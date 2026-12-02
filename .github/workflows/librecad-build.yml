@@ -114,6 +114,7 @@ jobs:
     steps:
       - name: 增量检查（已发布则跳过）
         id: reuse
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -142,7 +143,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
             build-essential cmake ninja-build git file perl gzip \
             qtbase5-dev qttools5-dev libqt5svg5-dev qt5-qmake \
-            libboost-dev libgl1-mesa-dev libglu1-mesa-dev zlib1g-dev libqt5opengl5-dev qttools5-dev-tools
+            libboost-dev libfreetype-dev libgl1-mesa-dev libglu1-mesa-dev zlib1g-dev libqt5opengl5-dev qttools5-dev-tools
           cmake --version | head -1
 
       - name: 恢复构建缓存
@@ -159,7 +160,24 @@ jobs:
         if: steps.reuse.outputs.skip != 'true'
         run: |
           set -e
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+          mkdir -p boost-cmake
+          cat > boost-cmake/BoostConfig.cmake <<'EOF'
+          set(Boost_VERSION_STRING "1.90.0")
+          set(Boost_VERSION 109000)
+          set(Boost_FOUND TRUE)
+          if(NOT TARGET Boost::headers)
+            add_library(Boost::headers INTERFACE IMPORTED)
+            set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "$PWD/boost")
+          endif()
+          if(NOT TARGET Boost::boost)
+            add_library(Boost::boost INTERFACE IMPORTED)
+            set_target_properties(Boost::boost PROPERTIES INTERFACE_LINK_LIBRARIES Boost::headers)
+          endif()
+          if(NOT TARGET Boost::disable_autolinking)
+            add_library(Boost::disable_autolinking INTERFACE IMPORTED)
+          endif()
+          EOF
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBoost_DIR="$PWD/boost-cmake"
           cmake --build build -j"$(nproc)"
           mkdir -p dist
 
@@ -246,6 +264,7 @@ jobs:
     steps:
       - name: 增量检查（已发布则跳过）
         id: reuse
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -295,10 +314,27 @@ jobs:
           key: librecad-build-${{ needs.prepare.outputs.version }}-${{ matrix.target }}-${{ hashFiles('.github/workflows/librecad-build.yml') }}
 
       - name: CMake 配置 + 编译（缓存命中时增量编译）
-        shell: cmd
+        shell: bash
         run: |
-          mkdir dist
-          cmake -S . -B generated -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DBOOST_ROOT="%CD%\boost" -DBUILD_SHARED_LIBS=ON
+          set -e
+          mkdir -p dist boost-cmake
+          cat > boost-cmake/BoostConfig.cmake <<'EOF'
+          set(Boost_VERSION_STRING "1.87.0")
+          set(Boost_VERSION 108700)
+          set(Boost_FOUND TRUE)
+          if(NOT TARGET Boost::headers)
+            add_library(Boost::headers INTERFACE IMPORTED)
+            set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "$PWD/boost")
+          endif()
+          if(NOT TARGET Boost::boost)
+            add_library(Boost::boost INTERFACE IMPORTED)
+            set_target_properties(Boost::boost PROPERTIES INTERFACE_LINK_LIBRARIES Boost::headers)
+          endif()
+          if(NOT TARGET Boost::disable_autolinking)
+            add_library(Boost::disable_autolinking INTERFACE IMPORTED)
+          endif()
+          EOF
+          cmake -S . -B generated -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DBUILD_SHARED_LIBS=ON -DBoost_DIR="$PWD/boost-cmake"
           cmake --build generated --config Release --parallel
 
       - name: 定位产物并部署 Qt 运行库
@@ -360,6 +396,7 @@ jobs:
     steps:
       - name: 增量检查（已发布则跳过）
         id: reuse
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -396,11 +433,28 @@ jobs:
           cpu: 2
           prepare: |
             pkg bootstrap -y
-            pkg install -y cmake ninja qt5-buildtools qt5-core qt5-gui qt5-widgets qt5-svg qt5-printsupport qt5-linguisttools boost-libs
+            pkg install -y cmake ninja qt5-buildtools qt5-core qt5-gui qt5-widgets qt5-svg qt5-printsupport qt5-network qt5-qmake qt5-linguisttools boost-libs freetype2
           run: |
             set -e
+            mkdir -p boost-cmake
+            cat > boost-cmake/BoostConfig.cmake <<'EOF'
+            set(Boost_VERSION_STRING "1.90.0")
+            set(Boost_VERSION 109000)
+            set(Boost_FOUND TRUE)
+            if(NOT TARGET Boost::headers)
+              add_library(Boost::headers INTERFACE IMPORTED)
+              set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "/usr/local/include")
+            endif()
+            if(NOT TARGET Boost::boost)
+              add_library(Boost::boost INTERFACE IMPORTED)
+              set_target_properties(Boost::boost PROPERTIES INTERFACE_LINK_LIBRARIES Boost::headers)
+            endif()
+            if(NOT TARGET Boost::disable_autolinking)
+              add_library(Boost::disable_autolinking INTERFACE IMPORTED)
+            endif()
+            EOF
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-              -DCMAKE_PREFIX_PATH=/usr/local
+              -DCMAKE_PREFIX_PATH=/usr/local -DBoost_DIR="$PWD/boost-cmake"
             cmake --build build -j2
             BIN=$(find build -maxdepth 4 -type f \( -name librecad -o -name LibreCAD \) | head -1)
             echo "BIN=$BIN"; file "$BIN"
