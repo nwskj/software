@@ -177,6 +177,11 @@ jobs:
             add_library(Boost::disable_autolinking INTERFACE IMPORTED)
           endif()
           EOF
+          cat > boost-cmake/BoostConfigVersion.cmake <<'EOFV'
+          set(PACKAGE_VERSION "1.90.0")
+          set(PACKAGE_VERSION_COMPATIBLE TRUE)
+          set(PACKAGE_VERSION_EXACT FALSE)
+          EOFV
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBoost_DIR="$PWD/boost-cmake"
           cmake --build build -j"$(nproc)"
           mkdir -p dist
@@ -318,7 +323,7 @@ jobs:
         run: |
           set -e
           mkdir -p dist boost-cmake
-          cat > boost-cmake/BoostConfig.cmake <<'EOF'
+          cat > boost-cmake/BoostConfig.cmake <<EOF
           set(Boost_VERSION_STRING "1.87.0")
           set(Boost_VERSION 108700)
           set(Boost_FOUND TRUE)
@@ -334,6 +339,11 @@ jobs:
             add_library(Boost::disable_autolinking INTERFACE IMPORTED)
           endif()
           EOF
+          cat > boost-cmake/BoostConfigVersion.cmake <<'EOFV'
+          set(PACKAGE_VERSION "1.87.0")
+          set(PACKAGE_VERSION_COMPATIBLE TRUE)
+          set(PACKAGE_VERSION_EXACT FALSE)
+          EOFV
           cmake -S . -B generated -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DBUILD_SHARED_LIBS=ON -DBoost_DIR="$PWD/boost-cmake"
           cmake --build generated --config Release --parallel
 
@@ -453,6 +463,11 @@ jobs:
               add_library(Boost::disable_autolinking INTERFACE IMPORTED)
             endif()
             EOF
+            cat > boost-cmake/BoostConfigVersion.cmake <<'EOFV'
+            set(PACKAGE_VERSION "1.90.0")
+            set(PACKAGE_VERSION_COMPATIBLE TRUE)
+            set(PACKAGE_VERSION_EXACT FALSE)
+            EOFV
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
               -DCMAKE_PREFIX_PATH=/usr/local -DBoost_DIR="$PWD/boost-cmake"
             cmake --build build -j2
