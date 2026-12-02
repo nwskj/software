@@ -231,7 +231,7 @@ jobs:
           cpu: 2
           prepare: |
             pkg bootstrap -y
-            pkg install -y gmake perl5
+            pkg install -y gmake perl5 curl
           run: |
             set -e
             VERSION="${{ needs.prepare.outputs.version }}"
