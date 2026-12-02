@@ -99,7 +99,9 @@ jobs:
   # ── Linux：amd64 / arm64（Qt5 原生编译，静态链接不可行）───
   linux:
     needs: prepare
-    if: needs.prepare.outputs.build == 'true' && !contains(fromJSON(needs.prepare.outputs.assets), format('librecad-{0}-{1}.tar.gz', needs.prepare.outputs.version, matrix.target))
+    if: needs.prepare.outputs.build == 'true'
+    outputs:
+      skip: ${{ steps.reuse.outputs.skip }}
     strategy:
       fail-fast: false
       matrix:
@@ -110,7 +112,22 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
+      - name: 增量检查（已发布则跳过）
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NAME: librecad-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz
+        run: |
+          set -e
+          if gh release view "$PROJECT-$VERSION" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
+            echo "已有 $NAME，复用不再重编"; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 检出上游稳定版
+        if: steps.reuse.outputs.skip != 'true'
         uses: actions/checkout@v4
         with:
           repository: LibreCAD/LibreCAD
@@ -118,6 +135,7 @@ jobs:
           fetch-depth: 1
 
       - name: 安装 Qt5 与构建依赖
+        if: steps.reuse.outputs.skip != 'true'
         run: |
           set -e
           sudo apt-get update -qq
@@ -128,6 +146,7 @@ jobs:
           cmake --version | head -1
 
       - name: 恢复构建缓存
+        if: steps.reuse.outputs.skip != 'true'
         uses: actions/cache@v4
         id: cache
         with:
@@ -137,6 +156,7 @@ jobs:
           key: librecad-build-${{ needs.prepare.outputs.version }}-${{ matrix.target }}-${{ hashFiles('.github/workflows/librecad-build.yml') }}
 
       - name: CMake 配置 + 编译（缓存命中时增量编译）
+        if: steps.reuse.outputs.skip != 'true'
         run: |
           set -e
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
@@ -144,6 +164,7 @@ jobs:
           mkdir -p dist
 
       - name: 定位产物
+        if: steps.reuse.outputs.skip != 'true'
         run: |
           set -e
           BIN=$(find build -maxdepth 4 -type f \( -name librecad -o -name LibreCAD \) | head -1)
@@ -152,6 +173,7 @@ jobs:
           ls -l "$BIN"
 
       - name: 运行校验（offscreen 渲染 DXF → PNG）
+        if: steps.reuse.outputs.skip != 'true'
         run: |
           set -e
           cat > /tmp/t.dxf <<'DXF'
@@ -186,6 +208,7 @@ jobs:
           echo "✓ ${{ matrix.target }} 运行校验通过（PNG 生成成功）"
 
       - name: 打包 tar.gz（gzip -9）
+        if: steps.reuse.outputs.skip != 'true'
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
@@ -197,6 +220,7 @@ jobs:
           ls -l "dist/librecad-$VERSION-${{ matrix.target }}.tar.gz"
 
       - uses: actions/upload-artifact@v4
+        if: steps.reuse.outputs.skip != 'true'
         with:
           name: ${{ matrix.target }}
           path: dist/*.tar.gz
@@ -205,7 +229,9 @@ jobs:
   # ── Windows：amd64 / 386（MSVC + Qt5 aqt 原生编译）──────────
   windows:
     needs: prepare
-    if: needs.prepare.outputs.build == 'true' && !contains(fromJSON(needs.prepare.outputs.assets), format('librecad-{0}-{1}.zip', needs.prepare.outputs.version, matrix.target))
+    if: needs.prepare.outputs.build == 'true'
+    outputs:
+      skip: ${{ steps.reuse.outputs.skip }}
     strategy:
       fail-fast: false
       matrix:
@@ -218,6 +244,20 @@ jobs:
             cmake_arch: Win32
     runs-on: windows-2022
     steps:
+      - name: 增量检查（已发布则跳过）
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NAME: librecad-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.zip
+        run: |
+          set -e
+          if gh release view "$PROJECT-$VERSION" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
+            echo "已有 $NAME，复用不再重编"; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 检出上游稳定版
         uses: actions/checkout@v4
         with:
@@ -226,6 +266,7 @@ jobs:
           fetch-depth: 1
 
       - name: 安装 Qt5（aqt）
+        if: steps.reuse.outputs.skip != 'true'
         uses: jurplel/install-qt-action@v4
         with:
           version: "5.15.2"
@@ -236,6 +277,7 @@ jobs:
           cache: true
 
       - name: 下载 Boost 头文件
+        if: steps.reuse.outputs.skip != 'true'
         shell: bash
         run: |
           curl -sSL --retry 3 -o boost.7z https://archives.boost.io/release/1.87.0/source/boost_1_87_0.7z
@@ -260,6 +302,7 @@ jobs:
           cmake --build generated --config Release --parallel
 
       - name: 定位产物并部署 Qt 运行库
+        if: steps.reuse.outputs.skip != 'true'
         shell: bash
         run: |
           set -e
@@ -270,6 +313,7 @@ jobs:
           cp "$EXE" "librecad-${{ needs.prepare.outputs.version }}/LibreCAD.exe"
 
       - name: 运行校验（offscreen --help，best-effort）
+        if: steps.reuse.outputs.skip != 'true'
         shell: bash
         continue-on-error: true
         run: |
@@ -284,6 +328,7 @@ jobs:
           fi
 
       - name: 打包 zip（-9，含 windeployqt 运行库）
+        if: steps.reuse.outputs.skip != 'true'
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         shell: pwsh
@@ -299,6 +344,7 @@ jobs:
           Get-ChildItem dist | Format-Table Name,Length
 
       - uses: actions/upload-artifact@v4
+        if: steps.reuse.outputs.skip != 'true'
         with:
           name: ${{ matrix.target }}
           path: dist/*.zip
@@ -307,9 +353,25 @@ jobs:
   # ── FreeBSD amd64：QEMU 虚机内原生编译 + 原生运行校验 ───────
   freebsd:
     needs: prepare
-    if: needs.prepare.outputs.build == 'true' && !contains(fromJSON(needs.prepare.outputs.assets), format('librecad-{0}-freebsd-amd64.tar.gz', needs.prepare.outputs.version))
+    if: needs.prepare.outputs.build == 'true'
+    outputs:
+      skip: ${{ steps.reuse.outputs.skip }}
     runs-on: ubuntu-latest
     steps:
+      - name: 增量检查（已发布则跳过）
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NAME: librecad-${{ needs.prepare.outputs.version }}-freebsd-amd64.tar.gz
+        run: |
+          set -e
+          if gh release view "$PROJECT-$VERSION" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
+            echo "已有 $NAME，复用不再重编"; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 检出上游稳定版
         uses: actions/checkout@v4
         with:
@@ -325,7 +387,7 @@ jobs:
           key: librecad-build-${{ needs.prepare.outputs.version }}-freebsd-amd64-${{ hashFiles('.github/workflows/librecad-build.yml') }}
 
       - name: FreeBSD 14.3 内编译 + 校验
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.reuse.outputs.skip != 'true' && steps.cache.outputs.cache-hit != 'true'
         uses: vmactions/freebsd-vm@v1
         with:
           release: "14.3"
@@ -366,6 +428,7 @@ jobs:
           ls -l dist/*.tar.gz
 
       - uses: actions/upload-artifact@v4
+        if: steps.reuse.outputs.skip != 'true'
         with:
           name: freebsd-amd64
           path: dist/*.tar.gz
@@ -500,8 +563,7 @@ jobs:
   # ── 全部成功 → 清理缓存 ─────────────────────────────────────
   cleanup:
     needs: [release, linux, windows, freebsd]
-    if: always() && needs.release.result == 'success' && needs.linux.result == 'success' \
-        && needs.windows.result == 'success' && needs.freebsd.result == 'success'
+    if: always() && needs.release.result == 'success' && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.freebsd.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: 删除构建缓存
