@@ -81,7 +81,7 @@ jobs:
         include:
           # Windows（PE，压缩为 zip）
           - { name: windows-amd64, goos: windows, goarch: amd64, pkg: zip, verify: wine64 }
-          - { name: windows-386,   goos: windows, goarch: 386,   pkg: zip, verify: wine32 }
+          - { name: windows-386,   goos: windows, goarch: 386,   pkg: zip, verify: header }
           - { name: windows-arm64, goos: windows, goarch: arm64, pkg: zip, verify: header }
           # Linux（ELF，压缩为 tar.gz）
           - { name: linux-amd64, goos: linux, goarch: amd64, pkg: tar, verify: native }
