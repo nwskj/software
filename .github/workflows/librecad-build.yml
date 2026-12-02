@@ -377,7 +377,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          EXE=$(find generated -maxdepth 3 -type f -name LibreCAD.exe | head -1)
+          EXE=$(find generated -maxdepth 3 -type f \( -iname "librecad.exe" -o -iname "LibreCAD.exe" \) | head -1)
           echo "EXE=$EXE"
           echo "EXE=$EXE" >> "$GITHUB_ENV"
           mkdir -p "librecad-${{ needs.prepare.outputs.version }}"
