@@ -165,7 +165,7 @@ jobs:
         run: |
           set -e
           mkdir -p "nginx-$VERSION"
-          JOBS="$(nproc)" sh scripts/build-nginx.sh "${{ matrix.target }}" "$VERSION" "nginx-$VERSION"
+          JOBS="$(nproc)" bash scripts/build-nginx.sh "${{ matrix.target }}" "$VERSION" "nginx-$VERSION"
 
       - name: 运行校验（起服务 + HTTP 请求）
         if: steps.reuse.outputs.skip != 'true'
@@ -173,7 +173,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -e
-          sh scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}" "${{ matrix.target }}"
+          bash scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}" "${{ matrix.target }}"
 
       - name: 打包 tar.gz（gzip -9 最高压缩）
         if: steps.reuse.outputs.skip != 'true'
@@ -245,7 +245,7 @@ jobs:
         run: |
           set -e
           mkdir -p "nginx-$VERSION"
-          JOBS="$(nproc)" sh scripts/build-nginx.sh "${{ matrix.target }}" "$VERSION" "nginx-$VERSION"
+          JOBS="$(nproc)" bash scripts/build-nginx.sh "${{ matrix.target }}" "$VERSION" "nginx-$VERSION"
 
       - name: 运行校验（wine）
         if: steps.reuse.outputs.skip != 'true'
@@ -254,7 +254,7 @@ jobs:
         run: |
           set -e
           export WINEPREFIX="$HOME/.wine-verify"
-          sh scripts/verify-win.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}.exe" "${{ matrix.target }}"
+          bash scripts/verify-win.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}.exe" "${{ matrix.target }}"
 
       - name: 打包 zip（-9 最高压缩）
         if: steps.reuse.outputs.skip != 'true'
@@ -317,13 +317,13 @@ jobs:
           cpu: 2
           prepare: |
             pkg bootstrap -y
-            pkg install -y gmake perl5 curl ca_root_nss
+            pkg install -y bash gmake perl5 curl ca_root_nss
           run: |
             set -e
             VERSION="${{ needs.prepare.outputs.version }}"
             mkdir -p "nginx-$VERSION"
-            MAKE=gmake JOBS=2 sh scripts/build-nginx.sh freebsd-amd64 "$VERSION" "nginx-$VERSION"
-            sh scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-freebsd-amd64" freebsd-amd64
+            MAKE=gmake JOBS=2 bash scripts/build-nginx.sh freebsd-amd64 "$VERSION" "nginx-$VERSION"
+            bash scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-freebsd-amd64" freebsd-amd64
 
       - name: 打包 tar.gz（gzip -9 最高压缩）
         if: steps.reuse.outputs.skip != 'true'
