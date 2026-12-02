@@ -79,7 +79,7 @@ jobs:
           git clone --depth 1 --branch "$VERSION" "https://github.com/${UPSTREAM}.git" src \
             || git clone --depth 1 "https://github.com/${UPSTREAM}.git" src
           cd src
-          (npm ci --omit=dev || npm install --omit=dev) --no-audit --no-fund
+          npm ci --no-audit --no-fund || npm install --no-audit --no-fund
           ls -d node_modules >/dev/null && echo "依赖安装完成"
 
       - name: 构建前端资源（如上游提供 build 脚本）
