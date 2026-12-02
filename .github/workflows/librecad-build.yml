@@ -68,10 +68,10 @@ jobs:
           REL="$PROJECT-$(git ls-remote --tags --refs https://github.com/LibreCAD/LibreCAD.git 'v*' | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+' | sort -V | tail -n1)"
           REL="${REL#librecad-v}"
           TAG="$PROJECT-$REL"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          created=$(gh release view "$TAG" --json createdAt -q .createdAt)
+          created=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json createdAt -q .createdAt)
           days=$(( ( $(date -u +%s) - $(date -u -d "$created" +%s) ) / 86400 ))
           if [ "$days" -ge 25 ]; then echo "build=true" >> "$GITHUB_OUTPUT"; else echo "未满 25 天，跳过"; echo "build=false" >> "$GITHUB_OUTPUT"; fi
 
@@ -88,8 +88,8 @@ jobs:
           if [ "$FORCE" = "true" ]; then
             echo "assets=[]" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            list=$(gh release view "$TAG" --json assets -q '[.assets[].name] | join(",")')
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            list=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '[.assets[].name] | join(",")')
             echo "assets=[\"$(echo "$list" | sed 's/,/",\"/g')\"]" >> "$GITHUB_OUTPUT"
             echo "已发布资产：$list"
           else
@@ -121,7 +121,7 @@ jobs:
           NAME: librecad-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz
         run: |
           set -e
-          if gh release view "$PROJECT-$VERSION" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
+          if gh release view "$PROJECT-$VERSION" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
             echo "已有 $NAME，复用不再重编"; echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -276,7 +276,7 @@ jobs:
           NAME: librecad-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.zip
         run: |
           set -e
-          if gh release view "$PROJECT-$VERSION" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
+          if gh release view "$PROJECT-$VERSION" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
             echo "已有 $NAME，复用不再重编"; echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -318,6 +318,18 @@ jobs:
             dist
           key: librecad-build-${{ needs.prepare.outputs.version }}-${{ matrix.target }}-${{ hashFiles('.github/workflows/librecad-build.yml') }}
 
+      - name: 构建 Freetype（Windows 无系统包）
+        shell: bash
+        run: |
+          set -e
+          curl -sSL --retry 3 -o ft.tar.xz https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz
+          tar xf ft.tar.xz
+          cmake -S freetype-2.13.3 -B ft-build -A ${{ matrix.cmake_arch }} -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON \
+            -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON
+          cmake --build ft-build --config Release --parallel
+          find ft-build -name "freetype.*" -maxdepth 3
+
       - name: CMake 配置 + 编译（缓存命中时增量编译）
         shell: bash
         run: |
@@ -344,7 +356,10 @@ jobs:
           set(PACKAGE_VERSION_COMPATIBLE TRUE)
           set(PACKAGE_VERSION_EXACT FALSE)
           EOFV
-          cmake -S . -B generated -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DBUILD_SHARED_LIBS=ON -DBoost_DIR="$PWD/boost-cmake"
+          cmake -S . -B generated -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DBUILD_SHARED_LIBS=ON \
+            -DBoost_DIR="$PWD/boost-cmake" \
+            -DFREETYPE_INCLUDE_DIRS="$PWD/freetype-2.13.3/include" \
+            -DFREETYPE_LIBRARY="$PWD/ft-build/Release/freetype.lib"
           cmake --build generated --config Release --parallel
 
       - name: 定位产物并部署 Qt 运行库
@@ -357,6 +372,8 @@ jobs:
           echo "EXE=$EXE" >> "$GITHUB_ENV"
           mkdir -p "librecad-${{ needs.prepare.outputs.version }}"
           cp "$EXE" "librecad-${{ needs.prepare.outputs.version }}/LibreCAD.exe"
+          DLL=$(find ft-build -maxdepth 3 -name "freetype*.dll" | head -1)
+          if [ -n "$DLL" ]; then cp "$DLL" "librecad-${{ needs.prepare.outputs.version }}/"; echo "已带上 $DLL"; fi
 
       - name: 运行校验（offscreen --help，best-effort）
         if: steps.reuse.outputs.skip != 'true'
@@ -413,7 +430,7 @@ jobs:
           NAME: librecad-${{ needs.prepare.outputs.version }}-freebsd-amd64.tar.gz
         run: |
           set -e
-          if gh release view "$PROJECT-$VERSION" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
+          if gh release view "$PROJECT-$VERSION" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
             echo "已有 $NAME，复用不再重编"; echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -443,7 +460,7 @@ jobs:
           cpu: 2
           prepare: |
             pkg bootstrap -y
-            pkg install -y cmake ninja qt5-buildtools qt5-core qt5-gui qt5-widgets qt5-svg qt5-printsupport qt5-network qt5-qmake qt5-linguisttools boost-libs freetype2 execinfo
+            pkg install -y cmake ninja qt5-buildtools qt5-core qt5-gui qt5-widgets qt5-svg qt5-printsupport qt5-network qt5-qmake qt5-linguisttools boost-libs freetype2 libexecinfo
           run: |
             set -e
             mkdir -p boost-cmake
