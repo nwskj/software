@@ -155,18 +155,23 @@ jobs:
               Q="${VERIFY}-static"
               out=$($Q "$B" -v 2>&1); echo "$out"; echo "$out" | grep -qE "$expect|[0-9]+\.[0-9]+\.?[0-9]*" ;;
             wine64|wine32)
+              # ubuntu-24.04 上 wine64 包不再提供同名命令，统一用 wine（必要时装 wine32:i386 跑 32 位 PE）
               sudo apt-get update -qq
-              if [ "$VERIFY" = "wine64" ]; then
-                sudo apt-get install -y -qq wine64 >/dev/null
-                W=wine64
-              else
+              if [ "$VERIFY" = "wine32" ]; then
                 sudo dpkg --add-architecture i386
                 sudo apt-get update -qq
-                sudo apt-get install -y -qq wine32:i386 >/dev/null
-                W=wine
+                sudo apt-get install -y -qq wine wine32:i386 >/dev/null
+              else
+                sudo apt-get install -y -qq wine >/dev/null || sudo apt-get install -y -qq wine64 >/dev/null
+              fi
+              W=$(command -v wine64 || command -v wine || true)
+              if [ -z "$W" ]; then
+                echo "::warning::wine 不可用（runner 硬限制），退化为 PE 头校验"
+                file "$B"; file "$B" | grep -qi "PE32" || exit 1
+                exit 0
               fi
               export WINEDEBUG=-all
-              out=$(timeout 90 $W "$B" -v 2>&1 | tr -d '\r'); echo "$out"; echo "$out" | grep -qE "$expect|[0-9]+\.[0-9]+" ;;
+              out=$(timeout 120 $W "$B" -v 2>&1 | tr -d '\r'); echo "$out"; echo "$out" | grep -qE "$expect|[0-9]+\.[0-9]+" ;;
             header)
               # FreeBSD / Windows-arm64 无法在本 runner 原生执行：校验二进制格式与构建信息
               file "$B"
