@@ -323,7 +323,7 @@ jobs:
             VERSION="${{ needs.prepare.outputs.version }}"
             mkdir -p "nginx-$VERSION"
             # FreeBSD clang 下 -s 属链接参数，放进 CFLAGS 会触发 -Werror，去掉它
-            sed -i 's/-O2 -s -ffunction-sections/-O2 -ffunction-sections/g' scripts/build-nginx.sh
+            sed -i '' -e 's/-O2 -s -ffunction-sections/-O2 -ffunction-sections/g' scripts/build-nginx.sh
             grep -n "COPT=" scripts/build-nginx.sh
             MAKE=gmake JOBS=2 bash scripts/build-nginx.sh freebsd-amd64 "$VERSION" "nginx-$VERSION"
             bash scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-freebsd-amd64" freebsd-amd64
