@@ -131,8 +131,9 @@ jobs:
           LDFLAGS="-s -w -X github.com/fatedier/frp/pkg/util/version.version=${VERSION}"
           EXT=""
           [ "$GOOS_" = "windows" ] && EXT=".exe"
-          go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" -o "$OUT/frpc$EXT" ./cmd/frpc
-          go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" -o "$OUT/frps$EXT" ./cmd/frps
+          # frp 的 web 控制台资源 dist 未入库，用 noweb tag 跳过 go:embed（编译更轻，纯 CLI 功能完整）
+          go build -trimpath -buildvcs=false -tags "frpc,noweb" -ldflags "$LDFLAGS" -o "$OUT/frpc$EXT" ./cmd/frpc
+          go build -trimpath -buildvcs=false -tags "frps,noweb" -ldflags "$LDFLAGS" -o "$OUT/frps$EXT" ./cmd/frps
           ls -l "$OUT"
           file "$OUT"/frpc$EXT || true
 
@@ -241,7 +242,8 @@ jobs:
           - 版本：${VERSION}
           - 上游：fatedier/frp（最新稳定版）
           - 构建：Go 纯静态编译（CGO_ENABLED=0），二进制内已剥离符号（-s -w）
-          - 每个平台压缩包内含 `frpc` 与 `frps` 两个可执行文件
+                    - 每个平台压缩包内含 `frpc` 与 `frps` 两个可执行文件
+          - 使用 `noweb` 构建标签：不含 Web 管理面板静态资源（纯 CLI + 配置文件模式完整），体积更小
 
           ## 平台对照表
           | 平台 | 压缩包 | 适用系统 |
