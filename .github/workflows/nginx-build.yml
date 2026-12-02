@@ -1,10 +1,12 @@
 name: nginx-build
 
-# ── 触发规则 ────────────────────────────────────────────────
-# 1) 手动触发：Actions → nginx-build → Run workflow
-# 2) 定时：每 25 天一次（cron + 发布间隔双重校验，见 prepare 任务）
-# 3) push 过滤：仅在 push 修改本 yaml 时进入，且 prepare 判定为 push 后直接跳过，
-#    不会真正构建，也不会影响仓库内其他 workflow 的定时任务
+# ════════════════════════════════════════════════════════════════════
+# nginx 多平台静态编译流水线
+#   触发：手动 workflow_dispatch / 定时每 25 天 / push 仅监听本文件（push 不触发真实构建）
+#   产物：每个平台架构一个最高等级压缩包 + reader.md；原始二进制、中间文件、日志不进 Release
+#   硬限制：GitHub 托管环境无原生 FreeBSD runner（改用 QEMU FreeBSD 虚机内原生编译+原生校验）；
+#           Windows-arm64 / FreeBSD-386 / FreeBSD-arm64 / FreeBSD-arm 缺少可用交叉工具链 → 跳过
+# ════════════════════════════════════════════════════════════════════
 on:
   workflow_dispatch:
     inputs:
@@ -31,14 +33,14 @@ env:
   PROJECT: nginx
 
 jobs:
-  # ── 准备：取上游最新稳定版 + 25 天门禁 ─────────────────────
+  # ── 1. 解析上游最新稳定版 + 25 天门禁 ─────────────────────────
   prepare:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
       build: ${{ steps.gate.outputs.build }}
     steps:
-      - name: 拉取 nginx 最新稳定版号
+      - name: 取 nginx 最新稳定版
         id: ver
         run: |
           set -euo pipefail
@@ -51,15 +53,15 @@ jobs:
           echo "最新稳定版：$latest"
           echo "version=$latest" >> "$GITHUB_OUTPUT"
 
-      - name: 构建门禁（push 跳过 / 25 天间隔）
+      - name: 构建门禁（push 不构建 / 满 25 天才构建）
         id: gate
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "push" ]; then
-            echo "push 事件：仅同步 workflow，不触发构建"
+            echo "push 事件：仅同步 workflow，不构建"
             echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -73,18 +75,15 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           created=$(echo "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["created_at"])')
-          assets=$(echo "$json" | python3 -c 'import json,sys;print(len(json.load(sys.stdin).get("assets",[])))')
           days=$(( ( $(date -u +%s) - $(date -u -d "$created" +%s) ) / 86400 ))
-          echo "上次发布 $TAG 于 $created（$days 天前，资产 $assets 个）"
+          echo "上次发布 $TAG 于 $created（$days 天前）"
           if [ "$days" -ge 25 ]; then
-            echo "已满 25 天，执行构建"
-            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "已满 25 天，执行构建"; echo "build=true" >> "$GITHUB_OUTPUT"
           else
-            echo "未满 25 天，本次跳过"
-            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "未满 25 天，跳过"; echo "build=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # ── Linux：amd64 / 386 / arm64 / arm，静态链接 ─────────────
+  # ── 2. Linux：amd64 / 386 / arm64 / arm ──────────────────────
   linux:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
@@ -107,7 +106,7 @@ jobs:
             *)           pkgs="" ;;
           esac
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            build-essential file curl ca-certificates perl xz-utils qemu-user-static $pkgs
+            build-essential file curl ca-certificates perl xz-utils zip qemu-user-static $pkgs
 
       - name: 恢复编译缓存
         uses: actions/cache@v4
@@ -127,22 +126,24 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: bash scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}" "${{ matrix.target }}"
 
-      - name: 最高压缩（xz -9e）
+      - name: 最高压缩打包 tar.gz
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          set -e
-          f="nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}"
-          xz -9e -T0 -k -f "$f"
-          ls -l "$f" "$f.xz"
+          set -euo pipefail
+          D="nginx-$VERSION"
+          BIN="nginx-$VERSION-${{ matrix.target }}"
+          chmod +x "$D/$BIN"
+          ( cd "$D" && tar --owner=0 --group=0 -cf - "$BIN" | gzip -9 -n > "$PROJECT-$VERSION-${{ matrix.target }}.tar.gz" )
+          ls -l "$D"/*.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
-          path: nginx-${{ needs.prepare.outputs.version }}/nginx-*
+          name: pkg-${{ matrix.target }}
+          path: nginx-${{ needs.prepare.outputs.version }}/*.tar.gz
           if-no-files-found: error
 
-  # ── Windows：amd64 / 386，mingw-w64 静态交叉编译 ───────────
+  # ── 3. Windows：amd64 / 386（mingw-w64 静态交叉编译）──────────
   windows:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
@@ -154,15 +155,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 安装 mingw-w64 + wine
+      - name: 安装 mingw-w64 / wine / zip
         run: |
           set -e
           sudo dpkg --add-architecture i386
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            build-essential file curl ca-certificates perl xz-utils mingw-w64 wine64 wine32:i386 || true
+            build-essential file curl ca-certificates perl xz-utils zip mingw-w64 wine64 wine32:i386 || true
           x86_64-w64-mingw32-gcc --version | head -1
-          i686-w64-mingw32-gcc --version | head -1
 
       - name: 恢复编译缓存
         uses: actions/cache@v4
@@ -183,28 +183,32 @@ jobs:
           WINEDEBUG: "-all"
         run: bash scripts/verify-win.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}.exe" "${{ matrix.target }}"
 
-      - name: 最高压缩（xz -9e）
+      - name: 最高压缩打包 zip
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          set -e
-          f="nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}.exe"
-          xz -9e -T0 -k -f "$f"
-          ls -l "$f" "$f.xz"
+          set -euo pipefail
+          D="nginx-$VERSION"
+          BIN="nginx-$VERSION-${{ matrix.target }}.exe"
+          ( cd "$D" && zip -9 -q "$PROJECT-$VERSION-${{ matrix.target }}.zip" "$BIN" )
+          ls -l "$D"/*.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
-          path: nginx-${{ needs.prepare.outputs.version }}/nginx-*
+          name: pkg-${{ matrix.target }}
+          path: nginx-${{ needs.prepare.outputs.version }}/*.zip
           if-no-files-found: error
 
-  # ── FreeBSD：GA 无原生 runner，用 QEMU 起 FreeBSD 虚机内原生编译+原生运行 ──
+  # ── 4. FreeBSD：QEMU 虚机内原生编译 + 原生运行校验 ────────────
   freebsd:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: 安装打包工具
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq file curl ca-certificates
 
       - name: 恢复编译缓存
         uses: actions/cache@v4
@@ -223,7 +227,7 @@ jobs:
           cpu: 2
           prepare: |
             pkg bootstrap -y
-            pkg install -y gmake curl ca-certificates perl5
+            pkg install -y gmake perl5
           run: |
             set -e
             VERSION="${{ needs.prepare.outputs.version }}"
@@ -231,64 +235,222 @@ jobs:
             MAKE=gmake JOBS=2 sh scripts/build-nginx.sh freebsd-amd64 "$VERSION" "nginx-$VERSION"
             sh scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-freebsd-amd64" freebsd-amd64
 
-      - name: 最高压缩（xz -9e）
+      - name: 最高压缩打包 tar.gz
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          set -e
-          f="nginx-$VERSION/nginx-$VERSION-freebsd-amd64"
-          file "$f"
-          xz -9e -T0 -k -f "$f"
-          ls -l "$f" "$f.xz"
+          set -euo pipefail
+          D="nginx-$VERSION"
+          BIN="nginx-$VERSION-freebsd-amd64"
+          file "$D/$BIN"
+          chmod +x "$D/$BIN"
+          ( cd "$D" && tar --owner=0 --group=0 -cf - "$BIN" | gzip -9 -n > "$PROJECT-$VERSION-freebsd-amd64.tar.gz" )
+          ls -l "$D"/*.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:
-          name: freebsd-amd64
-          path: nginx-${{ needs.prepare.outputs.version }}/nginx-*
+          name: pkg-freebsd-amd64
+          path: nginx-${{ needs.prepare.outputs.version }}/*.tar.gz
           if-no-files-found: error
 
-  # ── 发布：tag / 标题 = nginx-<版本>，附 reader.md 与校验和 ──
+  # ── 5. 发布：仅压缩包 + reader.md ─────────────────────────────
   release:
     needs: [prepare, linux, windows, freebsd]
     if: always() && needs.prepare.outputs.build == 'true' && !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
           path: all
           merge-multiple: true
 
-      - name: 生成 reader.md 与校验和
+      - name: 生成 reader.md
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          set -e
-          bash scripts/gen-reader-md.sh "$VERSION" all > "all/nginx-$VERSION-reader.md"
-          ( cd all && sha256sum nginx-* > "nginx-$VERSION-checksums.txt" )
+          set -euo pipefail
+          PROJ="$PROJECT"; V="$VERSION"
           ls -l all
+          {
+          echo "# ${PROJ} ${V} 静态编译包说明"
+          echo
+          echo "## 版本信息"
+          echo
+          echo "| 项目 | 内容 |"
+          echo "| --- | --- |"
+          echo "| 项目名称 | ${PROJ} |"
+          echo "| 版本 | ${V}（上游稳定分支 release-${V}） |"
+          echo "| 源码 | https://nginx.org/download/nginx-${V}.tar.gz |"
+          echo "| 编译方式 | 静态链接（static）+ strip + -O2 + 最小化模块 |"
+          echo "| 依赖库 | OpenSSL 3.0.16 / PCRE2 10.45 / zlib 1.3.1（全部静态编入） |"
+          echo "| 许可证 | BSD-2-Clause |"
+          echo
+          echo "## 压缩包对照表"
+          echo
+          echo "| 压缩包 | 平台 | 架构 | 大小 |"
+          echo "| --- | --- | --- | --- |"
+          } > "all/${PROJ}-${V}-reader.md"
 
-      - name: 创建 / 更新 Release
+          add_row() {
+            local name size
+            name=$(ls "all" | grep -E "^${PROJ}-${V}-$1\.(tar\.gz|zip)$" | head -n1 || true)
+            [ -n "$name" ] || return 0
+            size=$(du -h "all/$name" | awk '{print $1}')
+            echo "| \`$name\` | $2 | $3 | $size |" >> "all/${PROJ}-${V}-reader.md"
+          }
+          add_row "linux-amd64"   "Linux"   "x86_64（amd64）"
+          add_row "linux-386"     "Linux"   "x86（32 位）"
+          add_row "linux-arm64"   "Linux"   "ARM64（aarch64）"
+          add_row "linux-arm"     "Linux"   "ARMv7（armhf）"
+          add_row "windows-amd64" "Windows" "x86_64（amd64）"
+          add_row "windows-386"   "Windows" "x86（32 位）"
+          add_row "freebsd-amd64" "FreeBSD" "x86_64（amd64）"
+
+          {
+          echo
+          echo "> 未列出的平台（Windows-arm64、FreeBSD-386/arm64/arm）在当前 GitHub 托管环境下缺少可用交叉工具链，未编译。"
+          echo
+          echo "## 下载指引"
+          echo
+          echo "1. 确认目标机器平台与架构：Linux/FreeBSD 用 \`uname -s\`、\`uname -m\`，Windows 用 \`systeminfo\`；"
+          echo "2. x86_64 → amd64，i386/i686 → 386，aarch64/arm64 → arm64，armv7l → arm；"
+          echo "3. Linux/FreeBSD 下载 \`.tar.gz\`，Windows 下载 \`.zip\`，解压后即得到单个可执行文件；"
+          echo "4. 静态编译，无需安装 OpenSSL / PCRE / zlib 等任何运行库。"
+          echo
+          echo "## 部署与运行"
+          echo
+          echo '### Linux / FreeBSD'
+          echo
+          echo '```bash'
+          echo "tar -xzf ${PROJ}-${V}-linux-amd64.tar.gz"
+          echo "chmod +x ${PROJ}-${V}-linux-amd64"
+          echo "mkdir -p /usr/local/nginx/{conf,logs,html}"
+          echo "cp ${PROJ}-${V}-linux-amd64 /usr/local/nginx/sbin/nginx"
+          echo
+          echo "# 自备 conf/nginx.conf（可参考上游默认配置）"
+          echo "/usr/local/nginx/sbin/nginx -t -p /usr/local/nginx -c conf/nginx.conf    # 校验配置"
+          echo "/usr/local/nginx/sbin/nginx -p /usr/local/nginx -c conf/nginx.conf       # 启动"
+          echo "/usr/local/nginx/sbin/nginx -p /usr/local/nginx -c conf/nginx.conf -s reload  # 热加载"
+          echo "/usr/local/nginx/sbin/nginx -p /usr/local/nginx -c conf/nginx.conf -s quit    # 退出"
+          echo '```'
+          echo
+          echo '### Windows'
+          echo
+          echo '```powershell'
+          echo "Expand-Archive ${PROJ}-${V}-windows-amd64.zip -DestinationPath C:\\nginx"
+          echo "cd C:\\nginx"
+          echo ".\\${PROJ}-${V}-windows-amd64.exe -t -p . -c conf\\nginx.conf"
+          echo ".\\${PROJ}-${V}-windows-amd64.exe -p . -c conf\\nginx.conf"
+          echo ".\\${PROJ}-${V}-windows-amd64.exe -p . -c conf\\nginx.conf -s quit"
+          echo '```'
+          echo
+          echo "也可用 \`nssm install nginx C:\\nginx\\${PROJ}-${V}-windows-amd64.exe\` 注册为系统服务。"
+          echo
+          echo "## 权限配置"
+          echo
+          echo "- Linux 监听 80/443 需 root，或 \`setcap 'cap_net_bind_service=+ep' /usr/local/nginx/sbin/nginx\`；"
+          echo "- 建议使用独立非 root 账号运行，\`logs/\`、临时目录需可写；"
+          echo "- Windows 首次以管理员运行，之后可用 nssm 指定低权限账号；"
+          echo "- FreeBSD 监听低端口需 root 权限。"
+          echo
+          echo "## 参数用法"
+          echo
+          echo "| 参数 | 说明 |"
+          echo "| --- | --- |"
+          echo "| \`-p prefix\` | 指定运行目录前缀 |"
+          echo "| \`-c file\` | 指定配置文件路径 |"
+          echo "| \`-t\` | 仅校验配置文件语法 |"
+          echo "| \`-V\` | 输出版本与全部编译参数 |"
+          echo "| \`-s stop/quit/reload/reopen\` | 发送控制信号 |"
+          echo
+          echo "## 注意事项"
+          echo
+          echo "- 静态编译产物不支持 \`load_module\` 动态模块，第三方模块需自行重新编译；"
+          echo "- 已精简 mail 模块、大部分 stream 模块及 grpc/ssi/autoindex/userid/empty_gif 等，保留 HTTP 核心、rewrite、proxy、fastcgi、gzip_static、SSL、HTTP/2；"
+          echo "- 二进制已 strip，压缩包使用 gzip -9 / zip -9 最高等级压缩；"
+          echo "- 首次运行需自备 \`conf/nginx.conf\`、\`logs/\`、\`html/\` 目录结构。"
+          } >> "all/${PROJ}-${V}-reader.md"
+          head -20 "all/${PROJ}-${V}-reader.md"
+
+      - name: 生成 Release 说明
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          PROJ="$PROJECT"; V="$VERSION"
+          {
+          echo "## ${PROJ} ${V} 多平台静态编译版"
+          echo
+          echo "基于上游稳定分支 \`release-${V}\` 源码编译，OpenSSL、PCRE2、zlib 全部静态编入，单文件运行、无需安装运行库。"
+          echo "每个平台架构单独打包为最高等级压缩包，原始二进制与中间文件不进 Release，按需下载对应包即可。"
+          echo
+          echo "### 下载对照"
+          echo
+          echo "| 平台 | 架构 | 下载包 |"
+          echo "| --- | --- | --- |"
+          echo "| Linux | x86_64 | \`${PROJ}-${V}-linux-amd64.tar.gz\` |"
+          echo "| Linux | x86（32 位） | \`${PROJ}-${V}-linux-386.tar.gz\` |"
+          echo "| Linux | ARM64 | \`${PROJ}-${V}-linux-arm64.tar.gz\` |"
+          echo "| Linux | ARMv7 | \`${PROJ}-${V}-linux-arm.tar.gz\` |"
+          echo "| Windows | x86_64 | \`${PROJ}-${V}-windows-amd64.zip\` |"
+          echo "| Windows | x86（32 位） | \`${PROJ}-${V}-windows-386.zip\` |"
+          echo "| FreeBSD | x86_64 | \`${PROJ}-${V}-freebsd-amd64.tar.gz\` |"
+          echo
+          echo "### 系统架构匹配"
+          echo
+          echo "Linux/FreeBSD 执行 \`uname -m\`：x86_64 → amd64 包，i386/i686 → 386 包，aarch64 → arm64 包，armv7l → arm 包；"
+          echo "Windows 在「系统信息」中查看系统类型与位数，64 位选 amd64，32 位选 386；ARM 设备请先确认是否硬浮点（armhf）。"
+          echo
+          echo "### 部署使用方法"
+          echo
+          echo "Linux/FreeBSD：解压压缩包得到单个可执行文件，\`chmod +x\` 后放入 \`sbin/\` 目录，自备 \`conf/nginx.conf\`，"
+          echo "用 \`-p\` 指定运行目录即可启动、reload、退出；Windows：解压 zip 后在 CMD/PowerShell 前台运行，或用 nssm 注册为服务。"
+          echo "详细命令与参数说明见包内 \`reader.md\`。"
+          echo
+          echo "### 权限配置"
+          echo
+          echo "监听 80/443 需 root 或 \`setcap cap_net_bind_service=+ep\` 授权；生产环境建议独立低权限账号运行，"
+          echo "并保证 \`logs/\` 与临时目录可写；Windows 首次启动建议管理员权限。"
+          echo
+          echo "### 说明"
+          echo
+          echo "已精简 mail、大部分 stream 模块以及 grpc/ssi/autoindex 等非核心模块，保留 HTTP 核心、rewrite、proxy、fastcgi、gzip_static、SSL、HTTP/2；静态编译不支持动态模块加载。"
+          echo "Windows-arm64 与 FreeBSD-386/arm64/arm 因托管环境缺少可用交叉工具链，本期未编译。"
+          } > /tmp/notes.md
+          head -12 /tmp/notes.md
+
+      - name: 创建 / 更新 Release（清空旧资产后仅上传压缩包 + reader.md）
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          set -e
+          set -euo pipefail
           TAG="$PROJECT-$VERSION"
-          bash scripts/gen-release-notes.sh "$VERSION" all > /tmp/notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "$TAG" --notes-file /tmp/notes.md
+            gh release view "$TAG" --json assets -q '.assets[].name' | while read -r n; do
+              [ -n "$n" ] && gh release delete-asset "$TAG" "$n" -y || true
+            done
             gh release upload "$TAG" all/* --clobber
           else
             gh release create "$TAG" all/* --title "$TAG" --notes-file /tmp/notes.md --target main
           fi
+
+          expected=$(cd all && ls | sort)
+          for round in 1 2 3 4; do
+            actual=$(gh release view "$TAG" --json assets -q '.assets[].name' | sort)
+            missing=$(comm -23 <(echo "$expected") <(echo "$actual") || true)
+            [ -z "$missing" ] && break
+            echo "补传第 $round 轮：$missing"
+            for f in $missing; do gh release upload "$TAG" "all/$f" --clobber || true; done
+          done
+          echo "最终资产："
           gh release view "$TAG" --json assets -q '.assets[].name'
 
-  # ── 全部校验通过并发布成功 → 清理构建缓存 ─────────────────
+  # ── 6. 全部平台校验通过 + 发布成功 → 清理缓存 ────────────────
   cleanup:
-    needs: release
-    if: needs.release.result == 'success'
+    needs: [prepare, linux, windows, freebsd, release]
+    if: always() && needs.prepare.outputs.build == 'true' && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.freebsd.result == 'success' && needs.release.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: 删除 nginx-build 缓存
@@ -299,6 +461,5 @@ jobs:
           gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" \
             -q '.actions_caches[] | select(.key | startswith("nginx-build-")) | .id' \
             | while read -r id; do
-                echo "删除缓存 $id"
-                gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
+                echo "删除缓存 $id"; gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
               done
