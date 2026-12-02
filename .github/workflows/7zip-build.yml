@@ -64,14 +64,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-amd64, pkg: tar, verify: native, cxx: g++ }
-          - { name: windows-amd64, pkg: zip, verify: header, cxx: x86_64-w64-mingw32-g++ }
-          - { name: windows-386, pkg: zip, verify: header, cxx: i686-w64-mingw32-g++ }
+          - { name: linux-amd64, pkg: tar, verify: native, cxx: g++, cross: "" }
+          - { name: windows-amd64, pkg: zip, verify: header, cxx: x86_64-w64-mingw32-g++, cross: x86_64-w64-mingw32- }
+          - { name: windows-386, pkg: zip, verify: header, cxx: i686-w64-mingw32-g++, cross: i686-w64-mingw32- }
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       NAME: ${{ matrix.name }}
       PKG: ${{ matrix.pkg }}
       VERIFY: ${{ matrix.verify }}
+      CROSS: ${{ matrix.cross }}
     steps:
       - uses: actions/checkout@v4
       - name: 增量复用检查
@@ -96,10 +97,11 @@ jobs:
         working-directory: src/CPP/7zip/Bundles/Alone2
         run: |
           set -euo pipefail
+          mkdir -p "b/$NAME"
           case "$NAME" in
-            windows-amd64|windows-386) make -j"$(nproc)" -f makefile.gcc IS_MINGW=1 O=b/$NAME ;;
-            *) make -j"$(nproc)" -f makefile.gcc O=b/$NAME ;;
-          esac || true
+            windows-amd64|windows-386) make -j"$(nproc)" -f makefile.gcc IS_MINGW=1 CROSS_COMPILE="$CROSS" O="b/$NAME" || true ;;
+            *) make -j"$(nproc)" -f makefile.gcc O="b/$NAME" || true ;;
+          esac
           BIN=$(find "$GITHUB_WORKSPACE/src" -maxdepth 8 -type f \( -name '7zz' -o -name '7zz.exe' \) | head -1)
           [ -n "$BIN" ] || { echo "未找到 7zz 产物"; find "$GITHUB_WORKSPACE/src" -name '7zz*' | head; exit 1; }
           D="$GITHUB_WORKSPACE/7zip-${VERSION}"; mkdir -p "$D"
