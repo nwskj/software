@@ -1,0 +1,304 @@
+name: nginx-build
+
+# ── 触发规则 ────────────────────────────────────────────────
+# 1) 手动触发：Actions → nginx-build → Run workflow
+# 2) 定时：每 25 天一次（cron + 发布间隔双重校验，见 prepare 任务）
+# 3) push 过滤：仅在 push 修改本 yaml 时进入，且 prepare 判定为 push 后直接跳过，
+#    不会真正构建，也不会影响仓库内其他 workflow 的定时任务
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制构建（忽略 25 天间隔）"
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 0 */25 * *"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/nginx-build.yml"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: nginx-build
+  cancel-in-progress: false
+
+env:
+  PROJECT: nginx
+
+jobs:
+  # ── 准备：取上游最新稳定版 + 25 天门禁 ─────────────────────
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      build: ${{ steps.gate.outputs.build }}
+    steps:
+      - name: 拉取 nginx 最新稳定版号
+        id: ver
+        run: |
+          set -euo pipefail
+          latest=$(git ls-remote --tags --refs https://github.com/nginx/nginx.git 'release-*' \
+            | awk -F/ '{print $NF}' | sed 's/release-//' \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V | awk -F. '($2 % 2) == 0' | tail -n1)
+          [ -n "$latest" ] || { echo "::error::未找到稳定版本"; exit 1; }
+          curl -sSfI "https://nginx.org/download/nginx-$latest.tar.gz" >/dev/null
+          echo "最新稳定版：$latest"
+          echo "version=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: 构建门禁（push 跳过 / 25 天间隔）
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "push 事件：仅同步 workflow，不触发构建"
+            echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "手动触发，执行构建"
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          TAG="$PROJECT-$VERSION"
+          json=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" 2>/dev/null || true)
+          if [ -z "$json" ] || [ "$json" = "null" ]; then
+            echo "尚无 $TAG 发布记录，执行构建"
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          created=$(echo "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["created_at"])')
+          assets=$(echo "$json" | python3 -c 'import json,sys;print(len(json.load(sys.stdin).get("assets",[])))')
+          days=$(( ( $(date -u +%s) - $(date -u -d "$created" +%s) ) / 86400 ))
+          echo "上次发布 $TAG 于 $created（$days 天前，资产 $assets 个）"
+          if [ "$days" -ge 25 ]; then
+            echo "已满 25 天，执行构建"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "未满 25 天，本次跳过"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ── Linux：amd64 / 386 / arm64 / arm，静态链接 ─────────────
+  linux:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-amd64, linux-386, linux-arm64, linux-arm]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装工具链
+        run: |
+          set -e
+          sudo apt-get update -qq
+          case "${{ matrix.target }}" in
+            linux-386)   pkgs="gcc-multilib" ;;
+            linux-arm64) pkgs="gcc-aarch64-linux-gnu" ;;
+            linux-arm)   pkgs="gcc-arm-linux-gnueabihf" ;;
+            *)           pkgs="" ;;
+          esac
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            build-essential file curl ca-certificates perl xz-utils qemu-user-static $pkgs
+
+      - name: 恢复编译缓存
+        uses: actions/cache@v4
+        id: cache
+        with:
+          path: nginx-${{ needs.prepare.outputs.version }}
+          key: nginx-build-${{ needs.prepare.outputs.version }}-${{ matrix.target }}-${{ hashFiles('scripts/*.sh') }}
+
+      - name: 编译（最小化静态）
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash scripts/build-nginx.sh "${{ matrix.target }}" "$VERSION" "nginx-$VERSION"
+
+      - name: 运行校验
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}" "${{ matrix.target }}"
+
+      - name: 最高压缩（xz -9e）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          f="nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}"
+          xz -9e -T0 -k -f "$f"
+          ls -l "$f" "$f.xz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: nginx-${{ needs.prepare.outputs.version }}/nginx-*
+          if-no-files-found: error
+
+  # ── Windows：amd64 / 386，mingw-w64 静态交叉编译 ───────────
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [windows-amd64, windows-386]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 mingw-w64 + wine
+        run: |
+          set -e
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            build-essential file curl ca-certificates perl xz-utils mingw-w64 wine64 wine32:i386 || true
+          x86_64-w64-mingw32-gcc --version | head -1
+          i686-w64-mingw32-gcc --version | head -1
+
+      - name: 恢复编译缓存
+        uses: actions/cache@v4
+        id: cache
+        with:
+          path: nginx-${{ needs.prepare.outputs.version }}
+          key: nginx-build-${{ needs.prepare.outputs.version }}-${{ matrix.target }}-${{ hashFiles('scripts/*.sh') }}
+
+      - name: 编译（mingw-w64 静态）
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash scripts/build-nginx.sh "${{ matrix.target }}" "$VERSION" "nginx-$VERSION"
+
+      - name: 运行校验（wine）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          WINEDEBUG: "-all"
+        run: bash scripts/verify-win.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}.exe" "${{ matrix.target }}"
+
+      - name: 最高压缩（xz -9e）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          f="nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}.exe"
+          xz -9e -T0 -k -f "$f"
+          ls -l "$f" "$f.xz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: nginx-${{ needs.prepare.outputs.version }}/nginx-*
+          if-no-files-found: error
+
+  # ── FreeBSD：GA 无原生 runner，用 QEMU 起 FreeBSD 虚机内原生编译+原生运行 ──
+  freebsd:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 恢复编译缓存
+        uses: actions/cache@v4
+        id: cache
+        with:
+          path: nginx-${{ needs.prepare.outputs.version }}
+          key: nginx-build-${{ needs.prepare.outputs.version }}-freebsd-amd64-${{ hashFiles('scripts/*.sh') }}
+
+      - name: FreeBSD 14.3 内编译 + 原生运行校验
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.3"
+          arch: x86_64
+          mem: 4096
+          cpu: 2
+          prepare: |
+            pkg bootstrap -y
+            pkg install -y gmake curl ca-certificates perl5
+          run: |
+            set -e
+            VERSION="${{ needs.prepare.outputs.version }}"
+            mkdir -p "nginx-$VERSION"
+            MAKE=gmake JOBS=2 sh scripts/build-nginx.sh freebsd-amd64 "$VERSION" "nginx-$VERSION"
+            sh scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-freebsd-amd64" freebsd-amd64
+
+      - name: 最高压缩（xz -9e）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          f="nginx-$VERSION/nginx-$VERSION-freebsd-amd64"
+          file "$f"
+          xz -9e -T0 -k -f "$f"
+          ls -l "$f" "$f.xz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freebsd-amd64
+          path: nginx-${{ needs.prepare.outputs.version }}/nginx-*
+          if-no-files-found: error
+
+  # ── 发布：tag / 标题 = nginx-<版本>，附 reader.md 与校验和 ──
+  release:
+    needs: [prepare, linux, windows, freebsd]
+    if: always() && needs.prepare.outputs.build == 'true' && !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: all
+          merge-multiple: true
+
+      - name: 生成 reader.md 与校验和
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          bash scripts/gen-reader-md.sh "$VERSION" all > "all/nginx-$VERSION-reader.md"
+          ( cd all && sha256sum nginx-* > "nginx-$VERSION-checksums.txt" )
+          ls -l all
+
+      - name: 创建 / 更新 Release
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          TAG="$PROJECT-$VERSION"
+          bash scripts/gen-release-notes.sh "$VERSION" all > /tmp/notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file /tmp/notes.md
+            gh release upload "$TAG" all/* --clobber
+          else
+            gh release create "$TAG" all/* --title "$TAG" --notes-file /tmp/notes.md --target main
+          fi
+          gh release view "$TAG" --json assets -q '.assets[].name'
+
+  # ── 全部校验通过并发布成功 → 清理构建缓存 ─────────────────
+  cleanup:
+    needs: release
+    if: needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 删除 nginx-build 缓存
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" \
+            -q '.actions_caches[] | select(.key | startswith("nginx-build-")) | .id' \
+            | while read -r id; do
+                echo "删除缓存 $id"
+                gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
+              done
