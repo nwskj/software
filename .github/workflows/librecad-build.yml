@@ -332,6 +332,8 @@ jobs:
 
       - name: CMake 配置 + 编译（缓存命中时增量编译）
         shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1"
         run: |
           set -e
           mkdir -p dist boost-cmake
