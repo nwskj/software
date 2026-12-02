@@ -135,7 +135,7 @@ jobs:
             linux-arm64)
               CFG="--enable-cross-compile --target-os=linux --arch=aarch64 --cross-prefix=aarch64-linux-gnu-" ;;
             linux-arm)
-              CFG="--enable-cross-compile --target-os=linux --arch=arm --cpu=armv7-a --cross-prefix=arm-linux-gnueabihf- --extra-cflags='-mfpu=neon -mfloat-abi=hard'" ;;
+              CFG="--enable-cross-compile --target-os=linux --arch=arm --cpu=armv7-a --cross-prefix=arm-linux-gnueabihf- --extra-cflags=-mfpu=neon" ;;
             windows-amd64)
               CFG="--enable-cross-compile --target-os=mingw32 --arch=x86_64 --cross-prefix=x86_64-w64-mingw32-" ;;
             windows-386)
@@ -158,7 +158,8 @@ jobs:
         run: |
           set -euo pipefail
           D="$GITHUB_WORKSPACE/ffmpeg-${VERSION}"
-          B=$(ls "$D"/bin/ffmpeg "$D"/bin/ffmpeg.exe 2>/dev/null | head -1)
+          if [ -f "$D/bin/ffmpeg.exe" ]; then B="$D/bin/ffmpeg.exe"; else B="$D/bin/ffmpeg"; fi
+          [ -f "$B" ] || { echo "找不到可执行文件"; ls -l "$D" "$D/bin" 2>/dev/null; exit 1; }
           case "$VERIFY" in
             native)
               out=$("$B" -version 2>&1); echo "$out" | head -3; echo "$out" | grep -q "ffmpeg version ${VERSION}" ;;
@@ -226,7 +227,7 @@ jobs:
           release: '14.3'
           usesh: true
           prepare: |
-            pkg install -y gmake nasm xz git
+            pkg install -y gmake nasm git
           run: |
             set -e
             git clone --depth 1 --branch "n${VERSION}" https://github.com/FFmpeg/FFmpeg.git src
