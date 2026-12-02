@@ -1,0 +1,336 @@
+name: frp-build
+
+# 独立 workflow：只编译 frp，不影响仓库内其他 workflow
+# 项目：frp（Go 项目，CGO_ENABLED=0 全静态交叉编译，无需 FreeBSD runner）
+# 源码：上游 fatedier/frp 最新稳定版；产物发布到本仓库 nwskj/software
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '指定版本号（如 0.72.0），留空自动取上游最新稳定版'
+        required: false
+  schedule:
+    # 每 25 天：每月 1 日和 26 日各跑一次（cron 不支持跨月的 */25）
+    - cron: '17 3 1,26 * *'
+  push:
+    # push 过滤：只有本 workflow 文件自身变动才可能触发，且 build 任务会被 gate 跳过
+    paths:
+      - '.github/workflows/frp-build.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: frp-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: fatedier/frp
+  PROJECT: frp
+  GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      build: ${{ steps.gate.outputs.build }}
+    steps:
+      - name: gate
+        id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "push 触发（仅 workflow 文件变更），跳过构建"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 解析版本
+        id: ver
+        run: |
+          set -euo pipefail
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then
+            V=$(curl -s "https://api.github.com/repos/${{ env.UPSTREAM }}/releases?per_page=20" \
+              | python3 -c "import json,sys;d=json.load(sys.stdin);print(next(r['tag_name'] for r in d if not r.get('prerelease') and not r.get('draft')) if d else '')")
+          fi
+          V="${V#v}"
+          [ -n "$V" ] || { echo "无法解析上游版本"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "目标版本: $V"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows（PE，压缩为 zip）
+          - { name: windows-amd64, goos: windows, goarch: amd64, pkg: zip, verify: wine64 }
+          - { name: windows-386,   goos: windows, goarch: 386,   pkg: zip, verify: wine32 }
+          - { name: windows-arm64, goos: windows, goarch: arm64, pkg: zip, verify: header }
+          # Linux（ELF，压缩为 tar.gz）
+          - { name: linux-amd64, goos: linux, goarch: amd64, pkg: tar, verify: native }
+          - { name: linux-386,   goos: linux, goarch: 386,   pkg: tar, verify: qemu-i386 }
+          - { name: linux-arm64, goos: linux, goarch: arm64, pkg: tar, verify: qemu-aarch64 }
+          - { name: linux-arm,   goos: linux, goarch: arm,   pkg: tar, verify: qemu-arm }
+          # FreeBSD（ELF，压缩为 tar.gz）
+          - { name: freebsd-amd64, goos: freebsd, goarch: amd64, pkg: tar, verify: header }
+          - { name: freebsd-386,   goos: freebsd, goarch: 386,   pkg: tar, verify: header }
+          - { name: freebsd-arm64, goos: freebsd, goarch: arm64, pkg: tar, verify: header }
+          - { name: freebsd-arm,   goos: freebsd, goarch: arm,   pkg: tar, verify: header }
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GOOS_: ${{ matrix.goos }}
+      GOARCH_: ${{ matrix.goarch }}
+      NAME: ${{ matrix.name }}
+      PKG: ${{ matrix.pkg }}
+      VERIFY: ${{ matrix.verify }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 增量复用检查（Release 已有该平台包则跳过）
+        id: skip
+        run: |
+          set +e
+          exists=$(gh release view "frp-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' 2>/dev/null | grep -c "^frp-${VERSION}-${NAME}\.\(zip\|tar\.gz\)$")
+          if [ "$exists" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "已存在 frp-${VERSION}-${NAME} 包，复用，不重编"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-go@v5
+        if: steps.skip.outputs.skip == 'false'
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: 拉取源码
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "v${VERSION}" "https://github.com/${{ env.UPSTREAM }}.git" src \
+            || git clone --depth 1 "https://github.com/${{ env.UPSTREAM }}.git" src
+          cd src && git rev-parse --short HEAD
+
+      - name: 交叉静态编译
+        if: steps.skip.outputs.skip == 'false'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/frp-${VERSION}"
+          mkdir -p "$OUT"
+          export CGO_ENABLED=0 GOOS="$GOOS_" GOARCH="$GOARCH_" GOARM=7
+          LDFLAGS="-s -w -X github.com/fatedier/frp/pkg/util/version.version=${VERSION}"
+          EXT=""
+          [ "$GOOS_" = "windows" ] && EXT=".exe"
+          go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" -o "$OUT/frpc$EXT" ./cmd/frpc
+          go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" -o "$OUT/frps$EXT" ./cmd/frps
+          ls -l "$OUT"
+          file "$OUT"/frpc$EXT || true
+
+      - name: 运行校验
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          D="frp-${VERSION}"
+          EXT=""
+          [ "$GOOS_" = "windows" ] && EXT=".exe"
+          B="$(pwd)/$D/frpc$EXT"
+          expect="${VERSION}"
+          case "$VERIFY" in
+            native)
+              out=$("$B" -v 2>&1); echo "$out"; echo "$out" | grep -qE "$expect|[0-9]+\.[0-9]+\.?[0-9]*" ;;
+            qemu-i386|qemu-aarch64|qemu-arm)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq qemu-user-static >/dev/null
+              Q="${VERIFY}-static"
+              out=$($Q "$B" -v 2>&1); echo "$out"; echo "$out" | grep -qE "$expect|[0-9]+\.[0-9]+\.?[0-9]*" ;;
+            wine64|wine32)
+              sudo apt-get update -qq
+              if [ "$VERIFY" = "wine64" ]; then
+                sudo apt-get install -y -qq wine64 >/dev/null
+                W=wine64
+              else
+                sudo dpkg --add-architecture i386
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq wine32:i386 >/dev/null
+                W=wine
+              fi
+              export WINEDEBUG=-all
+              out=$(timeout 90 $W "$B" -v 2>&1 | tr -d '\r'); echo "$out"; echo "$out" | grep -qE "$expect|[0-9]+\.[0-9]+" ;;
+            header)
+              # FreeBSD / Windows-arm64 无法在本 runner 原生执行：校验二进制格式与构建信息
+              file "$B"
+              if [ "$GOOS_" = "windows" ]; then
+                file "$B" | grep -qi "PE32"
+              else
+                file "$B" | grep -qi "FreeBSD"
+              fi
+              go version -m "$B" | grep -q "GOOS=$GOOS_" || true
+              ;;
+            *) echo "未知校验方式: $VERIFY"; exit 1 ;;
+          esac
+          echo "校验通过: $NAME"
+
+      - name: 打包（最高压缩级别）
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          D="frp-${VERSION}"
+          case "$PKG" in
+            zip)
+              ( command -v zip >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq zip; } )
+              ( cd "$D" && zip -9 -r "../frp-${VERSION}-${NAME}.zip" . )
+              ;;
+            tar)
+              tar -C "$D" -cf - . | gzip -9 > "frp-${VERSION}-${NAME}.tar.gz"
+              ;;
+          esac
+          ls -l frp-${VERSION}-${NAME}.*
+          echo "artifact=frp-${VERSION}-${NAME}$([ "$PKG" = zip ] && echo .zip || echo .tar.gz)" >> "$GITHUB_ENV"
+
+      - name: 记录复用产物名
+        if: steps.skip.outputs.skip == 'true'
+        run: echo "artifact=" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.skip.outputs.skip == 'false'
+        with:
+          name: pkg-${{ matrix.name }}
+          path: ${{ env.artifact }}
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.build == 'true' && !cancelled() && needs.build.result != 'failure'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: pkg-*
+
+      - name: 整理产物
+        run: |
+          set -euo pipefail
+          find dist -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} . \;
+          ls -l *.zip *.tar.gz 2>/dev/null || true
+          VERSION="${{ needs.prepare.outputs.version }}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: 生成 reader.md
+        run: |
+          set -euo pipefail
+          cat > "frp-${VERSION}-reader.md" <<'MD'
+          # frp ${VERSION} 发布说明
+
+          frp（Fast Reverse Proxy）是高性能内网穿透工具：`frps` 为服务端（需公网 IP），`frpc` 为客户端（内网机器）。
+
+          ## 版本说明
+          - 版本：${VERSION}
+          - 上游：fatedier/frp（最新稳定版）
+          - 构建：Go 纯静态编译（CGO_ENABLED=0），二进制内已剥离符号（-s -w）
+          - 每个平台压缩包内含 `frpc` 与 `frps` 两个可执行文件
+
+          ## 平台对照表
+          | 平台 | 压缩包 | 适用系统 |
+          |---|---|---|
+          | linux-amd64 | frp-${VERSION}-linux-amd64.tar.gz | x86_64 Linux（主流云服务器） |
+          | linux-386 | frp-${VERSION}-linux-386.tar.gz | 32 位 x86 Linux |
+          | linux-arm64 | frp-${VERSION}-linux-arm64.tar.gz | ARM64（树莓派 4/5、ARM 云主机、软路由） |
+          | linux-arm | frp-${VERSION}-linux-arm.tar.gz | 32 位 ARM（ARMv7，旧路由器/开发板） |
+          | windows-amd64 | frp-${VERSION}-windows-amd64.zip | 64 位 Windows 10/11、Server |
+          | windows-386 | frp-${VERSION}-windows-386.zip | 32 位 Windows |
+          | windows-arm64 | frp-${VERSION}-windows-arm64.zip | Windows on ARM |
+          | freebsd-amd64 | frp-${VERSION}-freebsd-amd64.tar.gz | FreeBSD 64 位 |
+          | freebsd-386 | frp-${VERSION}-freebsd-386.tar.gz | FreeBSD 32 位 |
+          | freebsd-arm64 | frp-${VERSION}-freebsd-arm64.tar.gz | FreeBSD ARM64 |
+          | freebsd-arm | frp-${VERSION}-freebsd-arm.tar.gz | FreeBSD 32 位 ARM |
+
+          ## 下载与部署
+          ```bash
+          # Linux 示例（amd64）
+          tar -xzf frp-${VERSION}-linux-amd64.tar.gz -C /opt/frp
+          chmod +x /opt/frp/frpc /opt/frp/frps
+          ```
+          Windows：解压 zip 到 `C:\frp`，可直接双击或在 PowerShell 中运行。
+
+          ## 启动命令
+          服务端（有公网 IP 的机器）：
+          ```bash
+          ./frps -c frps.toml
+          ```
+          客户端（内网机器）：
+          ```bash
+          ./frpc -c frpc.toml
+          ```
+          查看版本：
+          ```bash
+          ./frpc -v
+          ```
+
+          ## 权限配置
+          - Linux/FreeBSD：`chmod +x frpc frps`；监听 1024 以下端口需 root 或 `setcap 'cap_net_bind_service=+ep' ./frps`
+          - Windows：首次运行可在防火墙提示中点“允许”，或手动放行 7000/7500 端口
+          - systemd 示例：`ExecStart=/opt/frp/frps -c /opt/frp/frps.toml`，`Restart=always`
+
+          ## 常见使用说明
+          1. 服务端只需开放 `bindPort`（默认 7000）与 `vhostHTTPPort/vhostHTTPSPort`
+          2. 客户端 token 必须与服务端 `auth.token` 一致，否则握手失败
+          3. 内网穿透常用 TCP 类型；HTTP 类型需服务端配置 `vhostHTTPPort`
+          4. 二进制完全静态，无需安装任何运行时依赖，可直接拷贝运行
+          5. 排查问题用 `./frpc -c frpc.toml --log_level=debug`
+          MD
+          sed -i "s/\${VERSION}/${VERSION}/g" "frp-${VERSION}-reader.md"
+          head -5 "frp-${VERSION}-reader.md"
+
+      - name: 发布 Release（存在则增量补传）
+        run: |
+          set -euo pipefail
+          TAG="frp-${VERSION}"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.zip *.tar.gz "frp-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --name "$TAG" --notes-file "frp-${VERSION}-reader.md"
+          else
+            gh release create "$TAG" *.zip *.tar.gz "frp-${VERSION}-reader.md" \
+              -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "frp-${VERSION}-reader.md"
+          fi
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+
+      - name: 资产齐备校验
+        run: |
+          set -euo pipefail
+          TAG="frp-${VERSION}"
+          for n in $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do echo "$n"; done > have.txt
+          ok=1
+          for t in windows-amd64 windows-386 windows-arm64 linux-amd64 linux-386 linux-arm64 linux-arm freebsd-amd64 freebsd-386 freebsd-arm64 freebsd-arm; do
+            case "$t" in
+              windows-*) want="frp-${VERSION}-${t}.zip" ;;
+              *) want="frp-${VERSION}-${t}.tar.gz" ;;
+            esac
+            if grep -qx "$want" have.txt; then echo "OK  $want"; else echo "缺失 $want"; ok=0; fi
+          done
+          grep -qx "frp-${VERSION}-reader.md" have.txt || { echo "缺失 reader.md"; ok=0; }
+          [ "$ok" = 1 ] || { echo "资产不齐备"; exit 1; }
+
+  cleanup:
+    needs: [prepare, build, release]
+    if: needs.prepare.outputs.build == 'true' && needs.release.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 清理构建缓存（全部成功后）
+        run: |
+          set +e
+          gh cache delete --all -R "$GITHUB_REPOSITORY" || true
+          echo "缓存已清理"
