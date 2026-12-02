@@ -227,13 +227,13 @@ jobs:
           cpu: 2
           prepare: |
             pkg bootstrap -y
-            pkg install -y gmake perl5 curl
+            pkg install -y gmake perl5 curl bash
           run: |
             set -e
             VERSION="${{ needs.prepare.outputs.version }}"
             mkdir -p "nginx-$VERSION"
-            MAKE=gmake JOBS=2 sh scripts/build-nginx.sh freebsd-amd64 "$VERSION" "nginx-$VERSION"
-            sh scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-freebsd-amd64" freebsd-amd64
+            MAKE=gmake JOBS=2 bash scripts/build-nginx.sh freebsd-amd64 "$VERSION" "nginx-$VERSION"
+            bash scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-freebsd-amd64" freebsd-amd64
 
       - name: 最高压缩打包 tar.gz
         env:
