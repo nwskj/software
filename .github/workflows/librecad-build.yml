@@ -300,6 +300,12 @@ jobs:
           tools: ""
           cache: true
 
+      - name: 配置 MSVC 环境
+        if: steps.reuse.outputs.skip != 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.cmake_arch == 'x64' && 'x64' || 'x86' }}
+
       - name: 下载 Boost 头文件
         if: steps.reuse.outputs.skip != 'true'
         shell: bash
@@ -359,12 +365,12 @@ jobs:
           set(PACKAGE_VERSION_COMPATIBLE TRUE)
           set(PACKAGE_VERSION_EXACT FALSE)
           EOFV
-          cmake -S . -B generated -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DBUILD_SHARED_LIBS=ON \
-            -DCMAKE_CXX_FLAGS="/D_USE_MATH_DEFINES /utf-8" \
+          cmake -S . -B generated -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_CXX_FLAGS="/D_USE_MATH_DEFINES /utf-8 /EHsc" \
             -DBoost_DIR="$ROOT/boost-cmake" \
             -DFREETYPE_INCLUDE_DIRS="$ROOT/freetype-2.13.3/include" \
             -DFREETYPE_LIBRARY="$ROOT/ft-build/Release/freetype.lib"
-          cmake --build generated --config Release --parallel
+          cmake --build generated --parallel
 
       - name: 定位产物并部署 Qt 运行库
         if: steps.reuse.outputs.skip != 'true'
