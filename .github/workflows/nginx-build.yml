@@ -258,6 +258,8 @@ jobs:
     needs: [prepare, linux, windows, freebsd]
     if: always() && needs.prepare.outputs.build == 'true' && !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success'
     runs-on: ubuntu-latest
+    env:
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -452,6 +454,8 @@ jobs:
     needs: [prepare, linux, windows, freebsd, release]
     if: always() && needs.prepare.outputs.build == 'true' && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.freebsd.result == 'success' && needs.release.result == 'success'
     runs-on: ubuntu-latest
+    env:
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: 删除 nginx-build 缓存
         env:
