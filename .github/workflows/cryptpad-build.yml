@@ -132,7 +132,8 @@ jobs:
       - name: 整理与 reader.md
         run: |
           set -euo pipefail
-          echo "VERSION=${{ needs.prepare.outputs.version }}" >> "$GITHUB_ENV"
+          VERSION="${{ needs.prepare.outputs.version }}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           find dist -type f -name '*.tar.gz' -exec cp {} . \;
           cat > "cryptpad-${VERSION}-reader.md" <<MD
           # CryptPad ${VERSION} 发布说明
