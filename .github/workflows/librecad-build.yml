@@ -406,14 +406,15 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         shell: pwsh
         run: |
-          $dir = "librecad-$VERSION"
+          $ver = $env:VERSION
+          $dir = "librecad-$ver"
           if (Get-Command windeployqt -ErrorAction SilentlyContinue) {
             windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw "$dir\LibreCAD.exe" 2>&1 | Out-String | Write-Host
           } else {
             Write-Host "::warning::windeployqt 不可用，压缩包仅含 exe，需自行安装 Qt5 运行库"
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "$dir\*" -DestinationPath "dist/librecad-$VERSION-${{ matrix.target }}.zip" -CompressionLevel Optimal -Force
+          Compress-Archive -Path "$dir\*" -DestinationPath "dist/librecad-$ver-${{ matrix.target }}.zip" -CompressionLevel Optimal -Force
           Get-ChildItem dist | Format-Table Name,Length
 
       - uses: actions/upload-artifact@v4
