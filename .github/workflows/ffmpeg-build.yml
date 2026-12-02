@@ -233,7 +233,7 @@ jobs:
             VERSION="${{ needs.prepare.outputs.version }}"
             git clone --depth 1 --branch "n${VERSION}" https://github.com/FFmpeg/FFmpeg.git src
             cd src
-            ./configure --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
+            ./configure --cc=cc --cxx=c++ --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
               --disable-ffplay --disable-x86asm --disable-autodetect \
               --enable-static --disable-shared \
               --extra-cflags="-O2" --prefix="${{ github.workspace }}/ffmpeg-${VERSION}"
