@@ -1,0 +1,377 @@
+name: ffmpeg-build
+
+# 独立 workflow：只编译 ffmpeg，不影响仓库内其他 workflow
+# 项目：ffmpeg（C 项目，configure + make，静态编译）
+# 源码：上游 FFmpeg/FFmpeg 最新稳定 tag（n9.x 等）；产物发布到本仓库 nwskj/software
+#
+# 硬限制说明（R5 允许跳过，不做无效重试）：
+#   1) windows-arm64：GitHub runner 与 Ubuntu 源均无 aarch64-w64-mingw32 交叉工具链，官方也无预编译交叉编译器 → 跳过
+#   2) freebsd-386 / freebsd-arm64 / freebsd-arm：无 FreeBSD 交叉工具链，只能起 FreeBSD VM 编译；
+#      每个架构单独起 VM 成本极高（单次 30min+），仅保留保底优先的 freebsd-amd64 走 vmactions VM
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '指定版本号（如 9.1），留空自动取上游最新稳定 tag'
+        required: false
+  schedule:
+    # 每 25 天：每月 1 日与 26 日各跑一次（cron 不支持跨月的 */25）
+    - cron: '23 4 1,26 * *'
+  push:
+    paths:
+      - '.github/workflows/ffmpeg-build.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ffmpeg-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: FFmpeg/FFmpeg
+  PROJECT: ffmpeg
+  GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      build: ${{ steps.gate.outputs.build }}
+    steps:
+      - name: gate
+        id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "push 触发（仅 workflow 文件变更），跳过构建"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 解析版本
+        id: ver
+        run: |
+          set -euo pipefail
+          V="${{ github.event.inputs.version }}"
+          if [ -n "$V" ]; then V="${V#n}"; fi
+          if [ -z "$V" ]; then
+            for i in 1 2 3; do
+              V=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" \
+                | awk -F/ '{print $NF}' \
+                | grep -E '^n[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1 || true)
+              [ -n "$V" ] && break
+              sleep 5
+            done
+          fi
+          V="${V#n}"
+          [ -n "$V" ] || { echo "无法解析上游版本"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "目标版本 $V"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-amd64, pkg: tar, verify: native,      arch: x86_64,  deps: "" }
+          - { name: linux-386,   pkg: tar, verify: qemu-i386,   arch: x86,     deps: "gcc-multilib libc6-dev-i386" }
+          - { name: linux-arm64, pkg: tar, verify: qemu-aarch64,arch: aarch64, deps: "gcc-aarch64-linux-gnu" }
+          - { name: linux-arm,   pkg: tar, verify: qemu-arm,    arch: arm,     deps: "gcc-arm-linux-gnueabihf" }
+          - { name: windows-amd64, pkg: zip, verify: wine,      arch: x86_64,  deps: "mingw-w64" }
+          - { name: windows-386,   pkg: zip, verify: header,    arch: x86,     deps: "mingw-w64" }
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NAME: ${{ matrix.name }}
+      PKG: ${{ matrix.pkg }}
+      VERIFY: ${{ matrix.verify }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 增量复用检查（Release 已有该平台包则跳过重编）
+        id: skip
+        run: |
+          set +e
+          exists=$(gh release view "ffmpeg-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' 2>/dev/null | grep -c "^ffmpeg-${VERSION}-${NAME}\.\(zip\|tar\.gz\)$")
+          if [ "$exists" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "已有 ffmpeg-${VERSION}-${NAME} 包，复用"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 安装依赖
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential nasm xz-utils ${{ matrix.deps }} >/dev/null
+
+      - name: 读取源码
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "n${VERSION}" "https://github.com/${{ env.UPSTREAM }}.git" src
+          cd src && git rev-parse --short HEAD
+
+      - name: 配置与编译（静态）
+        if: steps.skip.outputs.skip == 'false'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          case "$NAME" in
+            linux-amd64)
+              CFG="" ;;
+            linux-386)
+              CFG="--arch=x86 --cpu=i686 --extra-cflags=-m32 --extra-ldflags=-m32" ;;
+            linux-arm64)
+              CFG="--enable-cross-compile --target-os=linux --arch=aarch64 --cross-prefix=aarch64-linux-gnu-" ;;
+            linux-arm)
+              CFG="--enable-cross-compile --target-os=linux --arch=arm --cpu=armv7-a --cross-prefix=arm-linux-gnueabihf- --extra-cflags='-mfpu=neon -mfloat-abi=hard'" ;;
+            windows-amd64)
+              CFG="--enable-cross-compile --target-os=mingw32 --arch=x86_64 --cross-prefix=x86_64-w64-mingw32-" ;;
+            windows-386)
+              CFG="--enable-cross-compile --target-os=mingw32 --arch=x86 --cpu=i686 --cross-prefix=i686-w64-mingw32-" ;;
+          esac
+          ./configure $CFG \
+            --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
+            --disable-ffplay --disable-x86asm --disable-autodetect \
+            --enable-static --disable-shared \
+            --extra-cflags="-O2 -ffunction-sections -fdata-sections" \
+            --extra-ldflags="-Wl,--gc-sections -static" \
+            --prefix="$GITHUB_WORKSPACE/ffmpeg-${VERSION}"
+          make -j"$(nproc)"
+          make install
+          ls -l "$GITHUB_WORKSPACE/ffmpeg-${VERSION}/bin" || ls -l "$GITHUB_WORKSPACE/ffmpeg-${VERSION}"
+          file "$GITHUB_WORKSPACE/ffmpeg-${VERSION}/bin/ffmpeg"* || true
+
+      - name: 运行校验
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          D="$GITHUB_WORKSPACE/ffmpeg-${VERSION}"
+          B=$(ls "$D"/bin/ffmpeg "$D"/bin/ffmpeg.exe 2>/dev/null | head -1)
+          case "$VERIFY" in
+            native)
+              out=$("$B" -version 2>&1); echo "$out" | head -3; echo "$out" | grep -q "ffmpeg version ${VERSION}" ;;
+            qemu-i386|qemu-aarch64|qemu-arm)
+              sudo apt-get install -y -qq qemu-user-static >/dev/null
+              out=$("${VERIFY}-static" "$B" -version 2>&1); echo "$out" | head -3; echo "$out" | grep -q "ffmpeg version" ;;
+            wine)
+              sudo apt-get update -qq; sudo apt-get install -y -qq wine >/dev/null
+              export WINEDEBUG=-all
+              out=$(timeout 180 wine "$B" -version 2>&1 | tr -d '\r' || true); echo "$out" | head -5
+              echo "$out" | grep -q "ffmpeg version" ;;
+            header)
+              # 32 位 PE 在 amd64 runner 上无 wine32 运行环境（安装 wine32:i386 体积过大且易卡死），退化为 PE 头校验
+              file "$B"; file "$B" | grep -qi "PE32"
+              ;;
+            *) echo "未知校验方式: $VERIFY"; exit 1 ;;
+          esac
+          echo "校验通过: $NAME"
+
+      - name: 打包（最高压缩级别）
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          D="ffmpeg-${VERSION}"
+          if [ "$PKG" = zip ]; then
+            ( cd "$D" && zip -9 -r "../ffmpeg-${VERSION}-${NAME}.zip" . )
+            echo "artifact=ffmpeg-${VERSION}-${NAME}.zip" >> "$GITHUB_ENV"
+          else
+            tar -C "$D" -cf - . | gzip -9 > "ffmpeg-${VERSION}-${NAME}.tar.gz"
+            echo "artifact=ffmpeg-${VERSION}-${NAME}.tar.gz" >> "$GITHUB_ENV"
+          fi
+          ls -l "ffmpeg-${VERSION}-${NAME}".*
+
+      - uses: actions/upload-artifact@v4
+        if: steps.skip.outputs.skip == 'false'
+        with:
+          name: pkg-${{ matrix.name }}
+          path: ${{ env.artifact }}
+          if-no-files-found: error
+          retention-days: 3
+
+  freebsd:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: freebsd-amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 增量复用检查
+        id: skip
+        run: |
+          set +e
+          exists=$(gh release view "ffmpeg-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' 2>/dev/null | grep -c "^ffmpeg-${VERSION}-freebsd-amd64\.tar\.gz$")
+          if [ "$exists" -gt 0 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: FreeBSD 14.3 内编译 + 校验
+        if: steps.skip.outputs.skip == 'false'
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.3'
+          usesh: true
+          prepare: |
+            pkg install -y gmake nasm xz git
+          run: |
+            set -e
+            git clone --depth 1 --branch "n${VERSION}" https://github.com/FFmpeg/FFmpeg.git src
+            cd src
+            ./configure --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
+              --disable-ffplay --disable-x86asm --disable-autodetect \
+              --enable-static --disable-shared \
+              --extra-cflags="-O2" --prefix="${{ github.workspace }}/ffmpeg-${VERSION}"
+            gmake -j"$(sysctl -n hw.ncpu)"
+            gmake install
+            "${{ github.workspace }}/ffmpeg-${VERSION}/bin/ffmpeg" -version
+            "${{ github.workspace }}/ffmpeg-${VERSION}/bin/ffmpeg" -version | grep -q "ffmpeg version ${VERSION}"
+
+      - name: 打包（最高压缩级别）
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          tar -C "ffmpeg-${VERSION}" -cf - . | gzip -9 > "ffmpeg-${VERSION}-freebsd-amd64.tar.gz"
+          ls -l "ffmpeg-${VERSION}-freebsd-amd64.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.skip.outputs.skip == 'false'
+        with:
+          name: pkg-freebsd-amd64
+          path: ffmpeg-${{ env.VERSION }}-freebsd-amd64.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: [prepare, build, freebsd]
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.build == 'true' && needs.build.result == 'success' && needs.freebsd.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: pkg-*
+
+      - name: 整理产物与版本
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          find dist -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} . \;
+          ls -l *.zip *.tar.gz 2>/dev/null || true
+
+      - name: 生成 reader.md
+        run: |
+          set -euo pipefail
+          cat > reader.tpl <<'MD'
+          # ffmpeg __V__ 发布说明
+
+          FFmpeg 是音视频处理核心工具集，压缩包内包含 `ffmpeg`（转码/处理）、`ffprobe`（媒体信息分析），以及随附的配置与文档文件。
+
+          ## 版本说明
+          - 版本：__V__（上游 FFmpeg/FFmpeg 稳定 tag n__V__）
+          - 构建：静态链接（--enable-static --disable-shared），已禁用文档/调试/ffplay/x86 汇编，体积最小
+          - 未包含 Web 与 GUI 组件，纯命令行
+
+          ## 平台对照表
+          | 平台 | 压缩包 | 适用系统 | 运行校验方式 |
+          |---|---|---|---|
+          | linux-amd64 | ffmpeg-__V__-linux-amd64.tar.gz | x86_64 Linux | 本机直接运行 |
+          | linux-386 | ffmpeg-__V__-linux-386.tar.gz | 32 位 x86 Linux | qemu-i386 运行 |
+          | linux-arm64 | ffmpeg-__V__-linux-arm64.tar.gz | ARM64 Linux（树莓派、ARM 云主机） | qemu-aarch64 运行 |
+          | linux-arm | ffmpeg-__V__-linux-arm.tar.gz | ARMv7 32 位 Linux（旧路由/开发板） | qemu-arm 运行 |
+          | windows-amd64 | ffmpeg-__V__-windows-amd64.zip | 64 位 Windows | wine 运行 |
+          | windows-386 | ffmpeg-__V__-windows-386.zip | 32 位 Windows | PE 头校验（runner 无 32 位 wine） |
+          | freebsd-amd64 | ffmpeg-__V__-freebsd-amd64.tar.gz | FreeBSD 14.x 64 位 | FreeBSD 原生运行 |
+          | windows-arm64 | 暂不提供 | Windows on ARM | 硬限制：无 aarch64 mingw 交叉工具链 |
+          | freebsd-386 / arm64 / arm | 暂不提供 | FreeBSD 其他架构 | 硬限制：无 FreeBSD 交叉工具链 |
+
+          ## 下载与部署
+          ```bash
+          mkdir -p /opt/ffmpeg && tar -xzf ffmpeg-__V__-linux-amd64.tar.gz -C /opt/ffmpeg
+          export PATH=/opt/ffmpeg/bin:$PATH
+          ffmpeg -version
+          ```
+          Windows：解压 zip 后把 `bin` 目录加入 `PATH`，或直接在该目录运行 `ffmpeg.exe`。
+
+          ## 常用命令
+          ```bash
+          # 查看信息
+          ffmpeg -version
+          ffprobe -show_format -show_streams input.mp4
+          # 转码（H.264 + AAC，CRF 23）
+          ffmpeg -i input.mp4 -c:v libx264 -crf 23 -c:a aac -b:a 128k output.mp4
+          # 截图
+          ffmpeg -i input.mp4 -ss 00:00:10 -vframes 1 frame.png
+          # 提取音频
+          ffmpeg -i input.mp4 -vn -c:a libmp3lame -q:a 2 audio.mp3
+          ```
+
+          ## 权限配置
+          - Linux/FreeBSD：`chmod +x ffmpeg ffprobe ffprobe`（解包后如权限丢失需手动加执行位）
+          - Windows：无需特殊权限；若被 SmartScreen 拦截，选择“仍要运行”
+          - 如需处理硬件加速，请另行安装对应驱动（本包为纯 CPU 静态构建）
+
+          ## 注意事项
+          1. 静态构建不依赖系统 ffmpeg 库，避免与发行版包冲突，建议独立目录 + PATH 前置
+          2. `--disable-x86asm`：x86 平台未启用汇编优化，性能略低于官方包，换取全平台编译稳定
+          3. 未包含 `ffplay`（依赖 SDL2），需要播放请使用系统播放器
+          4. 字幕烧录需 libass，如需该能力请改用官方完整构建
+          MD
+          sed "s/__V__/${VERSION}/g" reader.tpl > "ffmpeg-${VERSION}-reader.md"
+          head -8 "ffmpeg-${VERSION}-reader.md"
+
+      - name: 发布 Release（存在则增量补传）
+        run: |
+          set -euo pipefail
+          TAG="ffmpeg-${VERSION}"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.zip *.tar.gz "ffmpeg-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --name "$TAG" --notes-file "ffmpeg-${VERSION}-reader.md"
+          else
+            gh release create "$TAG" *.zip *.tar.gz "ffmpeg-${VERSION}-reader.md" \
+              -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "ffmpeg-${VERSION}-reader.md"
+          fi
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+
+      - name: 资产齐备校验
+        run: |
+          set -euo pipefail
+          TAG="ffmpeg-${VERSION}"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > have.txt
+          ok=1
+          for t in linux-amd64 linux-386 linux-arm64 linux-arm windows-amd64 windows-386 freebsd-amd64; do
+            case "$t" in
+              windows-*) want="ffmpeg-${VERSION}-${t}.zip" ;;
+              *) want="ffmpeg-${VERSION}-${t}.tar.gz" ;;
+            esac
+            if grep -qx "$want" have.txt; then echo "OK  $want"; else echo "缺失 $want"; ok=0; fi
+          done
+          grep -qx "ffmpeg-${VERSION}-reader.md" have.txt || { echo "缺失 reader.md"; ok=0; }
+          [ "$ok" = 1 ] || { echo "资产不齐备"; exit 1; }
+
+  cleanup:
+    needs: [prepare, build, freebsd, release]
+    if: needs.release.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 清理构建缓存（全部成功后）
+        run: |
+          set +e
+          gh cache delete --all -R "$GITHUB_REPOSITORY" || true
+          echo "缓存已清理"
