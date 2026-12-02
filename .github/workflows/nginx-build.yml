@@ -41,18 +41,14 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       build: ${{ steps.gate.outputs.build }}
     steps:
-      - name: 取上游最新稳定版
+      - name: 固定目标版本
         id: ver
         run: |
           set -euo pipefail
-          latest=$(git ls-remote --tags --refs https://github.com/nginx/nginx.git 'release-*' \
-            | awk -F/ '{print $NF}' | sed 's/release-//' \
-            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
-            | sort -V | awk -F. '($2 % 2) == 0' | tail -n1)
-          [ -n "$latest" ] || { echo "::error::未找到稳定版本"; exit 1; }
-          curl -sSfI "https://nginx.org/download/nginx-$latest.tar.gz" >/dev/null
-          echo "最新稳定版：$latest"
-          echo "version=$latest" >> "$GITHUB_OUTPUT"
+          VERSION="1.30.8"
+          curl -sSfI "https://nginx.org/download/nginx-$VERSION.tar.gz" >/dev/null
+          echo "目标版本：$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: 构建门禁
         id: gate
@@ -70,11 +66,11 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           TAG="$PROJECT-$VERSION"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "尚无 $TAG，执行构建"
             echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          created=$(gh release view "$TAG" --json createdAt -q .createdAt)
+          created=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json createdAt -q .createdAt)
           days=$(( ( $(date -u +%s) - $(date -u -d "$created" +%s) ) / 86400 ))
           echo "上次发布 $TAG 于 $created（$days 天前）"
           if [ "$days" -ge 25 ]; then
@@ -83,126 +79,6 @@ jobs:
             echo "未满 25 天，跳过"
             echo "build=false" >> "$GITHUB_OUTPUT"
           fi
-
-  # ── Linux：amd64 / 386 / arm64 / arm（静态链接）─────────────
-  linux:
-    needs: prepare
-    if: needs.prepare.outputs.build == 'true'
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [linux-amd64, linux-386, linux-arm64, linux-arm]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 安装工具链
-        run: |
-          set -e
-          sudo apt-get update -qq
-          case "${{ matrix.target }}" in
-            linux-386)   pkgs="gcc-multilib" ;;
-            linux-arm64) pkgs="gcc-aarch64-linux-gnu" ;;
-            linux-arm)   pkgs="gcc-arm-linux-gnueabihf" ;;
-            *)           pkgs="" ;;
-          esac
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            build-essential file curl ca-certificates perl gzip zip qemu-user-static $pkgs
-
-      - name: 恢复编译缓存
-        uses: actions/cache@v4
-        id: cache
-        with:
-          path: |
-            nginx-${{ needs.prepare.outputs.version }}
-            .build/${{ matrix.target }}
-          key: nginx-build-${{ needs.prepare.outputs.version }}-${{ matrix.target }}-${{ hashFiles('scripts/*.sh') }}
-
-      - name: 编译（最小化静态）
-        if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: bash scripts/build-nginx.sh "${{ matrix.target }}" "$VERSION" "nginx-$VERSION"
-
-      - name: 运行校验（起服务 + HTTP 请求）
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: bash scripts/verify.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}" "${{ matrix.target }}"
-
-      - name: 打包 tar.gz（gzip -9 最高压缩）
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -e
-          src="nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}"
-          out="nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}.tar.gz"
-          tar -cf - -C "nginx-$VERSION" "$(basename "$src")" | gzip -9 -n > "$out"
-          ls -l "$out"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
-          path: nginx-${{ needs.prepare.outputs.version }}/*.tar.gz
-          if-no-files-found: error
-
-  # ── Windows：amd64 / 386（mingw-w64 静态交叉编译）───────────
-  windows:
-    needs: prepare
-    if: needs.prepare.outputs.build == 'true'
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [windows-amd64, windows-386]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 安装 mingw-w64 + wine
-        run: |
-          set -e
-          sudo dpkg --add-architecture i386
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            build-essential file curl ca-certificates perl gzip zip mingw-w64 wine64 wine32:i386 || true
-          x86_64-w64-mingw32-gcc --version | head -1
-          i686-w64-mingw32-gcc --version | head -1
-
-      - name: 恢复编译缓存
-        uses: actions/cache@v4
-        id: cache
-        with:
-          path: |
-            nginx-${{ needs.prepare.outputs.version }}
-            .build/${{ matrix.target }}
-          key: nginx-build-${{ needs.prepare.outputs.version }}-${{ matrix.target }}-${{ hashFiles('scripts/*.sh') }}
-
-      - name: 编译（mingw-w64 静态）
-        if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: bash scripts/build-nginx.sh "${{ matrix.target }}" "$VERSION" "nginx-$VERSION"
-
-      - name: 运行校验（wine）
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          WINEDEBUG: "-all"
-        run: bash scripts/verify-win.sh "nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}.exe" "${{ matrix.target }}"
-
-      - name: 打包 zip（-9 最高压缩）
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -e
-          exe="nginx-$VERSION-${{ matrix.target }}.exe"
-          out="nginx-$VERSION/nginx-$VERSION-${{ matrix.target }}.zip"
-          ( cd "nginx-$VERSION" && zip -9 -X -q "$(basename "$out")" "$exe" )
-          ls -l "$out"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
-          path: nginx-${{ needs.prepare.outputs.version }}/*.zip
-          if-no-files-found: error
 
   # ── FreeBSD amd64：QEMU 虚机内原生编译 + 原生运行校验 ───────
   freebsd:
@@ -218,7 +94,7 @@ jobs:
         with:
           path: |
             nginx-${{ needs.prepare.outputs.version }}
-            .build/${{ matrix.target }}
+            .build/freebsd-amd64
           key: nginx-build-${{ needs.prepare.outputs.version }}-freebsd-amd64-${{ hashFiles('scripts/*.sh') }}
 
       - name: FreeBSD 14.3 内编译 + 校验
@@ -257,9 +133,8 @@ jobs:
 
   # ── 发布：仅压缩包 + reader.md ──────────────────────────────
   release:
-    needs: [prepare, linux, windows, freebsd]
+    needs: [prepare, freebsd]
     if: always() && needs.prepare.outputs.build == 'true' && !cancelled()
-        && needs.linux.result == 'success' && needs.windows.result == 'success'
         && needs.freebsd.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -371,7 +246,6 @@ jobs:
         run: |
           set -euo pipefail
           TAG="$PROJECT-$VERSION"
-          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
 
           cat > /tmp/notes.md <<EOF
           ## nginx ${VERSION} 多平台最小化静态编译包
@@ -394,7 +268,13 @@ jobs:
           已裁剪 mail 与大部分 stream 模块，保留 HTTP 核心/rewrite/proxy/fastcgi/gzip/SSL/HTTP2；静态编译不支持动态模块；FreeBSD 386/arm64/arm 与 Windows arm64 因托管运行器无可用工具链暂未提供。
           EOF
 
-          gh release create "$TAG" all/nginx-* --title "$TAG" --notes-file /tmp/notes.md --target main
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release 已存在，仅增量上传本次产物（不删除既有 Linux/Windows 包）"
+            gh release upload "$TAG" all/nginx-* --clobber
+            gh release edit "$TAG" --title "$TAG" --notes-file /tmp/notes.md
+          else
+            gh release create "$TAG" all/nginx-* --title "$TAG" --notes-file /tmp/notes.md --target main
+          fi
 
           # 校验资产完整性，缺失则补传
           expected=$(cd all && ls | sort)
@@ -410,9 +290,8 @@ jobs:
 
   # ── 全部成功 → 清理缓存 ─────────────────────────────────────
   cleanup:
-    needs: [release, linux, windows, freebsd]
-    if: always() && needs.release.result == 'success' && needs.linux.result == 'success'
-        && needs.windows.result == 'success' && needs.freebsd.result == 'success'
+    needs: [release, freebsd]
+    if: always() && needs.release.result == 'success' && needs.freebsd.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: 删除 nginx-build 构建缓存
