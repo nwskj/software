@@ -132,9 +132,90 @@ jobs:
           path: ${{ env.artifact }}
           if-no-files-found: error
 
+  build-windows:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-amd64, platform: x64, msvc: x64 }
+          - { name: windows-386,   platform: x86, msvc: x86 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ip7z/7zip
+          ref: ${{ needs.prepare.outputs.version }}
+          path: src
+
+      - name: 增量复用检查
+        id: skip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NAME: ${{ matrix.name }}
+        run: |
+          $env:GH_TOKEN = "${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}"
+          $names = gh release view "7zip-$env:VERSION" -R "${{ github.repository }}" --json assets --jq '.assets[].name' 2>$null
+          if ($names -and ($names | Select-String -SimpleMatch "7zip-$env:VERSION-$env:NAME.zip")) {
+            "skip=true" >> $env:GITHUB_OUTPUT
+            Write-Host "已有包，复用"
+          } else {
+            "skip=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: 配置 MSVC 环境
+        if: steps.skip.outputs.skip == 'false'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc }}
+
+      - name: 最小化编译 7zz（nmake，无外部依赖）
+        if: steps.skip.outputs.skip == 'false'
+        shell: cmd
+        working-directory: src/CPP/7zip/Bundles/Alone2
+        run: |
+          nmake /nologo /f makefile PLATFORM=${{ matrix.platform }} USE_ASM=0
+
+      - name: 校验（原生运行）
+        if: steps.skip.outputs.skip == 'false'
+        shell: pwsh
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          $exe = Get-ChildItem -Path src/CPP/7zip/Bundles/Alone2 -Recurse -Filter 7zz.exe | Select-Object -First 1
+          if (-not $exe) { Write-Host "未找到 7zz.exe"; exit 1 }
+          Write-Host "产物: $($exe.FullName)"
+          $out = & $exe.FullName 2>&1 | Out-String
+          $out | Select-Object -First 8
+          if ($out -notmatch "7-Zip") { Write-Host "校验失败：无 7-Zip 输出"; exit 1 }
+          New-Item -ItemType Directory -Force -Path "pkg" | Out-Null
+          Copy-Item $exe.FullName "pkg/7zz.exe"
+          Write-Host "校验通过: $env:NAME"
+
+      - name: 打包（zip）
+        if: steps.skip.outputs.skip == 'false'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NAME: ${{ matrix.name }}
+        run: |
+          Compress-Archive -Path pkg/* -DestinationPath "7zip-$env:VERSION-$env:NAME.zip" -CompressionLevel Optimal
+          Get-Item "7zip-$env:VERSION-$env:NAME.zip" | Select-Object Name,Length
+
+      - uses: actions/upload-artifact@v4
+        if: steps.skip.outputs.skip == 'false'
+        with:
+          name: pkg-${{ matrix.name }}
+          path: 7zip-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.zip
+          if-no-files-found: error
+
   release:
-    needs: [prepare, build]
-    if: needs.prepare.outputs.build == 'true' && needs.build.result != 'failure'
+    needs: [prepare, build, build-windows]
+    if: needs.prepare.outputs.build == 'true' && needs.build.result == 'success' && needs.build-windows.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -157,7 +238,9 @@ jobs:
                     ## 平台对照表
                     | 平台 | 压缩包 | 适用系统 |
                     |---|---|---|
-                    | linux-amd64 | 7zip-${VERSION}-linux-amd64.tar.gz | x86_64 Linux |
+                    | linux-amd64 | 7zip-${VERSION}-linux-amd64.tar.gz | x86_64 Linux（gcc 构建） |
+                    | windows-amd64 | 7zip-${VERSION}-windows-amd64.zip | 64 位 Windows（MSVC 构建） |
+                    | windows-386 | 7zip-${VERSION}-windows-386.zip | 32 位 Windows（MSVC 构建） |
                                                             | windows-arm64 / freebsd-* / linux-arm / linux-386 | 暂不提供 | 官方 makefile 无对应构建路径（硬限制） |
 
                     ## 使用
@@ -169,7 +252,7 @@ jobs:
                     ## 权限与注意
                     - Linux：\`chmod +x 7zz\`
                     - Windows：直接运行 \`7zz.exe\`
-                    - arm64 包为交叉编译，未在本 runner 原生运行校验
+                    - 全部包均在本 runner 原生运行校验（linux 原机、windows 原机）
           MD
           cat "7zip-${VERSION}-reader.md"
       - name: 发布
@@ -191,13 +274,13 @@ jobs:
           TAG="7zip-${VERSION}"
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > have.txt
           ok=1
-          for t in linux-amd64; do
+          for t in linux-amd64 windows-amd64 windows-386; do
             case "$t" in windows-*) want="7zip-${VERSION}-${t}.zip";; *) want="7zip-${VERSION}-${t}.tar.gz";; esac
             grep -qx "$want" have.txt && echo "OK $want" || { echo "缺失 $want"; ok=0; }
           done
           [ "$ok" = 1 ] || exit 1
   cleanup:
-    needs: [prepare, build, release]
+    needs: [prepare, build, build-windows, release]
     if: needs.release.result == 'success'
     runs-on: ubuntu-24.04
     steps:
