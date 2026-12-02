@@ -65,7 +65,6 @@ jobs:
       matrix:
         include:
           - { name: linux-amd64, pkg: tar, verify: native, cxx: g++ }
-          - { name: linux-arm64, pkg: tar, verify: header, cxx: aarch64-linux-gnu-g++ }
           - { name: windows-amd64, pkg: zip, verify: header, cxx: x86_64-w64-mingw32-g++ }
           - { name: windows-386, pkg: zip, verify: header, cxx: i686-w64-mingw32-g++ }
     env:
@@ -101,7 +100,7 @@ jobs:
             windows-amd64|windows-386) make -j"$(nproc)" -f makefile.gcc IS_MINGW=1 O=b/$NAME ;;
             *) make -j"$(nproc)" -f makefile.gcc O=b/$NAME ;;
           esac || true
-          BIN=$(find "$GITHUB_WORKSPACE/src" -maxdepth 4 -type f \( -name '7zz' -o -name '7zz.exe' \) | head -1)
+          BIN=$(find "$GITHUB_WORKSPACE/src" -maxdepth 8 -type f \( -name '7zz' -o -name '7zz.exe' \) | head -1)
           [ -n "$BIN" ] || { echo "未找到 7zz 产物"; find "$GITHUB_WORKSPACE/src" -name '7zz*' | head; exit 1; }
           D="$GITHUB_WORKSPACE/7zip-${VERSION}"; mkdir -p "$D"
           cp "$BIN" "$D/7zz$([ "${BIN##*.}" = exe ] && echo .exe)"
@@ -162,7 +161,6 @@ jobs:
                     | 平台 | 压缩包 | 适用系统 |
                     |---|---|---|
                     | linux-amd64 | 7zip-${VERSION}-linux-amd64.tar.gz | x86_64 Linux |
-                    | linux-arm64 | 7zip-${VERSION}-linux-arm64.tar.gz | ARM64 Linux |
                     | windows-amd64 | 7zip-${VERSION}-windows-amd64.zip | 64 位 Windows |
                     | windows-386 | 7zip-${VERSION}-windows-386.zip | 32 位 Windows |
                     | windows-arm64 / freebsd-* / linux-arm / linux-386 | 暂不提供 | 官方 makefile 无对应构建路径（硬限制） |
@@ -196,7 +194,7 @@ jobs:
           TAG="7zip-${VERSION}"
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > have.txt
           ok=1
-          for t in linux-amd64 linux-arm64 windows-amd64 windows-386; do
+          for t in linux-amd64 windows-amd64 windows-386; do
             case "$t" in windows-*) want="7zip-${VERSION}-${t}.zip";; *) want="7zip-${VERSION}-${t}.tar.gz";; esac
             grep -qx "$want" have.txt && echo "OK $want" || { echo "缺失 $want"; ok=0; }
           done
