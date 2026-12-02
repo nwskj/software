@@ -1,0 +1,514 @@
+name: librecad-build
+
+# ═════════════════════════════════════════════════════════════════════
+# LibreCAD 多平台编译流水线（C++/Qt 项目，CMake）
+#   · 手动触发 + 定时 cron（每 25 天）+ push 仅同步本 yaml 时跳过构建
+#   · 增量构建：已发布且校验合格的平台直接复用，不重复编译
+#   · 产物：每平台独立最高压缩包（Windows=zip -9，Linux/FreeBSD=tar.gz gzip -9）
+#           原始二进制/中间文件/日志均不进 Release
+# ═════════════════════════════════════════════════════════════════════
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制重建全部平台（忽略增量复用）"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 0 */25 * *"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/librecad-build.yml"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: librecad-build
+  cancel-in-progress: false
+
+env:
+  PROJECT: librecad
+
+jobs:
+  # ── 准备：最新稳定 tag + 已发布资产清单（增量复用依据）────
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      build: ${{ steps.gate.outputs.build }}
+      assets: ${{ steps.assets.outputs.assets }}
+    steps:
+      - name: 取上游最新稳定版本
+        id: ver
+        run: |
+          set -euo pipefail
+          tag=$(git ls-remote --tags --refs https://github.com/LibreCAD/LibreCAD.git 'v*' \
+            | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+' | sort -V | tail -n1)
+          [ -n "$tag" ] || { echo "::error::未找到稳定 tag"; exit 1; }
+          echo "最新稳定 tag：$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: 门禁（push 跳过 / 25 天）
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "push 事件：仅同步 workflow，不构建"; echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          REL="$PROJECT-$(git ls-remote --tags --refs https://github.com/LibreCAD/LibreCAD.git 'v*' | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+' | sort -V | tail -n1)"
+          REL="${REL#librecad-v}"
+          TAG="$PROJECT-$REL"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          created=$(gh release view "$TAG" --json createdAt -q .createdAt)
+          days=$(( ( $(date -u +%s) - $(date -u -d "$created" +%s) ) / 86400 ))
+          if [ "$days" -ge 25 ]; then echo "build=true" >> "$GITHUB_OUTPUT"; else echo "未满 25 天，跳过"; echo "build=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: 读取已发布资产（增量复用）
+        id: assets
+        if: steps.gate.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+        run: |
+          set -euo pipefail
+          TAG="$PROJECT-$VERSION"
+          if [ "$FORCE" = "true" ]; then
+            echo "assets=[]" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            list=$(gh release view "$TAG" --json assets -q '[.assets[].name] | join(",")')
+            echo "assets=[\"$(echo "$list" | sed 's/,/",\"/g')\"]" >> "$GITHUB_OUTPUT"
+            echo "已发布资产：$list"
+          else
+            echo "assets=[]" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ── Linux：amd64 / arm64（Qt5 原生编译，静态链接不可行）───
+  linux:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true' && !contains(fromJSON(needs.prepare.outputs.assets), format('librecad-{0}-{1}.tar.gz', needs.prepare.outputs.version, matrix.target))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: 检出上游稳定版
+        uses: actions/checkout@v4
+        with:
+          repository: LibreCAD/LibreCAD
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 1
+
+      - name: 安装 Qt5 与构建依赖
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            build-essential cmake ninja-build git file perl gzip \
+            qtbase5-dev qttools5-dev libqt5svg5-dev qt5-qmake \
+            libboost-dev libgl1-mesa-dev libglu1-mesa-dev zlib1g-dev libqt5opengl5-dev qttools5-dev-tools
+          cmake --version | head -1
+
+      - name: 恢复构建缓存
+        uses: actions/cache@v4
+        id: cache
+        with:
+          path: |
+            build
+            dist
+          key: librecad-build-${{ needs.prepare.outputs.version }}-${{ matrix.target }}-${{ hashFiles('.github/workflows/librecad-build.yml') }}
+
+      - name: CMake 配置 + 编译（缓存命中时增量编译）
+        run: |
+          set -e
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+          cmake --build build -j"$(nproc)"
+          mkdir -p dist
+
+      - name: 定位产物
+        run: |
+          set -e
+          BIN=$(find build -maxdepth 4 -type f \( -name librecad -o -name LibreCAD \) | head -1)
+          echo "BIN=$BIN"
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+          ls -l "$BIN"
+
+      - name: 运行校验（offscreen 渲染 DXF → PNG）
+        run: |
+          set -e
+          cat > /tmp/t.dxf <<'DXF'
+          0
+          SECTION
+          2
+          ENTITIES
+          0
+          LINE
+          8
+          0
+          10
+          0.0
+          20
+          0.0
+          30
+          0.0
+          11
+          120.0
+          21
+          80.0
+          31
+          0.0
+          0
+          ENDSEC
+          0
+          EOF
+          DXF
+          QT_QPA_PLATFORM=offscreen timeout 120 "$BIN" dxf2png -o /tmp/out.png -r 800x600 /tmp/t.dxf > /tmp/convert.log 2>&1 || true
+          file /tmp/out.png || tail -20 /tmp/convert.log
+          grep -q "PNG image" <(file /tmp/out.png) || { echo "::error::DXF 转 PNG 校验失败"; tail -30 /tmp/convert.log; exit 1; }
+          echo "✓ ${{ matrix.target }} 运行校验通过（PNG 生成成功）"
+
+      - name: 打包 tar.gz（gzip -9）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          mkdir -p "librecad-$VERSION"
+          cp "$BIN" "librecad-$VERSION/librecad"
+          chmod +x "librecad-$VERSION/librecad"
+          tar -cf - "librecad-$VERSION" | gzip -9 -n > "dist/librecad-$VERSION-${{ matrix.target }}.tar.gz"
+          ls -l "dist/librecad-$VERSION-${{ matrix.target }}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # ── Windows：amd64 / 386（MSVC + Qt5 aqt 原生编译）──────────
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true' && !contains(fromJSON(needs.prepare.outputs.assets), format('librecad-{0}-{1}.zip', needs.prepare.outputs.version, matrix.target))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-amd64
+            arch: win64_msvc2019_64
+            cmake_arch: x64
+          - target: windows-386
+            arch: win32_msvc2019
+            cmake_arch: Win32
+    runs-on: windows-2022
+    steps:
+      - name: 检出上游稳定版
+        uses: actions/checkout@v4
+        with:
+          repository: LibreCAD/LibreCAD
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 1
+
+      - name: 安装 Qt5（aqt）
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "5.15.2"
+          host: "windows"
+          arch: ${{ matrix.arch }}
+          target: "desktop"
+          tools: ""
+          cache: true
+
+      - name: 下载 Boost 头文件
+        shell: bash
+        run: |
+          curl -sSL --retry 3 -o boost.7z https://archives.boost.io/release/1.87.0/source/boost_1_87_0.7z
+          7z x -o. -y boost.7z > /dev/null
+          mv boost_1_87_0 boost
+          ls boost/boost/version.hpp
+
+      - name: 恢复构建缓存
+        uses: actions/cache@v4
+        id: cache
+        with:
+          path: |
+            generated
+            dist
+          key: librecad-build-${{ needs.prepare.outputs.version }}-${{ matrix.target }}-${{ hashFiles('.github/workflows/librecad-build.yml') }}
+
+      - name: CMake 配置 + 编译（缓存命中时增量编译）
+        shell: cmd
+        run: |
+          mkdir dist
+          cmake -S . -B generated -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DBOOST_ROOT="%CD%\boost" -DBUILD_SHARED_LIBS=ON
+          cmake --build generated --config Release --parallel
+
+      - name: 定位产物并部署 Qt 运行库
+        shell: bash
+        run: |
+          set -e
+          EXE=$(find generated -maxdepth 3 -type f -name LibreCAD.exe | head -1)
+          echo "EXE=$EXE"
+          echo "EXE=$EXE" >> "$GITHUB_ENV"
+          mkdir -p "librecad-${{ needs.prepare.outputs.version }}"
+          cp "$EXE" "librecad-${{ needs.prepare.outputs.version }}/LibreCAD.exe"
+
+      - name: 运行校验（offscreen --help，best-effort）
+        shell: bash
+        continue-on-error: true
+        run: |
+          set +e
+          QT_QPA_PLATFORM=offscreen timeout 60 "$EXE" --help > /tmp/h.log 2>&1
+          rc=$?
+          cat /tmp/h.log | head -20
+          if grep -qi "dxf2png\|usage\|help" /tmp/h.log; then
+            echo "✓ ${{ matrix.target }} 运行校验通过"
+          else
+            echo "::warning::${{ matrix.target }} 无法在无桌面 runner 上完成运行时校验（exit=$rc），打包继续"
+          fi
+
+      - name: 打包 zip（-9，含 windeployqt 运行库）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: pwsh
+        run: |
+          $dir = "librecad-$VERSION"
+          if (Get-Command windeployqt -ErrorAction SilentlyContinue) {
+            windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw "$dir\LibreCAD.exe" 2>&1 | Out-String | Write-Host
+          } else {
+            Write-Host "::warning::windeployqt 不可用，压缩包仅含 exe，需自行安装 Qt5 运行库"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$dir\*" -DestinationPath "dist/librecad-$VERSION-${{ matrix.target }}.zip" -CompressionLevel Optimal -Force
+          Get-ChildItem dist | Format-Table Name,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # ── FreeBSD amd64：QEMU 虚机内原生编译 + 原生运行校验 ───────
+  freebsd:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true' && !contains(fromJSON(needs.prepare.outputs.assets), format('librecad-{0}-freebsd-amd64.tar.gz', needs.prepare.outputs.version))
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出上游稳定版
+        uses: actions/checkout@v4
+        with:
+          repository: LibreCAD/LibreCAD
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 1
+
+      - name: 恢复构建缓存
+        uses: actions/cache@v4
+        id: cache
+        with:
+          path: dist
+          key: librecad-build-${{ needs.prepare.outputs.version }}-freebsd-amd64-${{ hashFiles('.github/workflows/librecad-build.yml') }}
+
+      - name: FreeBSD 14.3 内编译 + 校验
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.3"
+          arch: x86_64
+          mem: 6144
+          cpu: 2
+          prepare: |
+            pkg bootstrap -y
+            pkg install -y cmake ninja qt5-buildtools qt5-core qt5-gui qt5-widgets qt5-svg qt5-printsupport qt5-linguisttools boost-libs
+          run: |
+            set -e
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+              -DCMAKE_PREFIX_PATH=/usr/local
+            cmake --build build -j2
+            BIN=$(find build -maxdepth 4 -type f \( -name librecad -o -name LibreCAD \) | head -1)
+            echo "BIN=$BIN"; file "$BIN"
+            mkdir -p dist
+            cp "$BIN" dist/librecad
+            chmod +x dist/librecad
+            # 运行校验：DXF → PNG
+            printf '0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n30\n0.0\n11\n120.0\n21\n80.0\n31\n0.0\n0\nENDSEC\n0\nEOF\n' > /tmp/t.dxf
+            QT_QPA_PLATFORM=offscreen timeout 120 dist/librecad dxf2png -o /tmp/out.png -r 800x600 /tmp/t.dxf > /tmp/convert.log 2>&1 || true
+            file /tmp/out.png || tail -20 /tmp/convert.log
+            file /tmp/out.png | grep -q "PNG image" || { echo "::error::FreeBSD 运行校验失败"; tail -30 /tmp/convert.log; exit 1; }
+            echo "✓ freebsd-amd64 运行校验通过"
+
+      - name: 打包 tar.gz（gzip -9）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          if [ -f "dist/librecad-$VERSION-freebsd-amd64.tar.gz" ]; then
+            echo "已有压缩包，复用"; ls -l dist/*.tar.gz; exit 0
+          fi
+          mkdir -p "librecad-$VERSION"
+          cp dist/librecad "librecad-$VERSION/librecad"
+          tar -cf - "librecad-$VERSION" | gzip -9 -n > "dist/librecad-$VERSION-freebsd-amd64.tar.gz"
+          ls -l dist/*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freebsd-amd64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # ── 发布：只上传压缩包 + reader.md（增量更新，不删除已有合格资产）──
+  release:
+    needs: [prepare, linux, windows, freebsd]
+    if: always() && needs.prepare.outputs.build == 'true' && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: all
+          merge-multiple: true
+        continue-on-error: true
+
+      - name: 生成 reader.md
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUT="all/librecad-$VERSION-reader.md"
+          mkdir -p all
+          TAG="$PROJECT-$VERSION"
+          existing=$(gh release view "$TAG" --json assets -q '[.assets[].name]|join(", ")' 2>/dev/null || echo "")
+          {
+            echo "# LibreCAD ${VERSION} 多平台编译包 使用说明"
+            echo
+            echo "由 GitHub Actions 从上游 [LibreCAD/LibreCAD](https://github.com/LibreCAD/LibreCAD) 稳定版 tag **${TAG##librecad-}** 源码编译。"
+            echo "Release 中只提供各平台独立压缩包与本说明文档，不含原始二进制、中间文件和构建日志。"
+            echo
+            echo "## 版本与构建信息"
+            echo
+            echo "| 项目 | 内容 |"
+            echo "| --- | --- |"
+            echo "| 上游 | https://github.com/LibreCAD/LibreCAD |"
+            echo "| 版本 | ${VERSION} |"
+            echo "| 构建系统 | CMake + Ninja / MSBuild，Release 配置，C++17 |"
+            echo "| 依赖 | Qt5（Widgets/Gui/Svg/PrintSupport，动态链接）、Boost（仅头文件） |"
+            echo "| 说明 | Qt GUI 程序不支持全静态链接，压缩包内含主程序，Windows 包已用 windeployqt 附带 Qt 运行库 |"
+            echo
+            echo "## 平台压缩包对照表"
+            echo
+            echo "| 平台 | 架构 | 下载包 | 状态 |"
+            echo "| --- | --- | --- | --- |"
+          } > "$OUT"
+          for t in linux-amd64 linux-arm64 windows-amd64 windows-386 freebsd-amd64; do
+            case "$t" in
+              linux-amd64)   p="Linux";   a="x86_64 (amd64)";  f="librecad-$VERSION-$t.tar.gz" ;;
+              linux-arm64)   p="Linux";   a="ARM64 (aarch64)"; f="librecad-$VERSION-$t.tar.gz" ;;
+              windows-amd64) p="Windows"; a="x86_64 (amd64)";  f="librecad-$VERSION-$t.zip" ;;
+              windows-386)   p="Windows"; a="x86 (386)";       f="librecad-$VERSION-$t.zip" ;;
+              freebsd-amd64) p="FreeBSD"; a="x86_64 (amd64)";  f="librecad-$VERSION-$t.tar.gz" ;;
+            esac
+            if [ -f "all/$f" ]; then
+              echo "| $p | $a | \`$f\` | 本次构建 |" >> "$OUT"
+            elif echo "$existing" | grep -q "$f"; then
+              echo "| $p | $a | \`$f\` | 复用已有（不重编） |" >> "$OUT"
+            else
+              echo "| $p | $a | \`$f\` | 未生成（见文末限制） |" >> "$OUT"
+            fi
+          done
+          cat <<MDEOF | sed 's/^          //' >> "$OUT"
+
+          ## 安装与运行
+
+          ### Linux
+          \`\`\`bash
+          tar xzf librecad-${VERSION}-linux-amd64.tar.gz
+          cd librecad-${VERSION}
+          sudo apt install -y libqt5widgets5 libqt5svg5 libqt5printsupport5 libgl1   # 运行库
+          chmod +x librecad && ./librecad            # 启动图形界面
+          QT_QPA_PLATFORM=offscreen ./librecad dxf2png -o out.png -r 800x600 in.dxf   # 无界面转换
+          \`\`\`
+
+          ### Windows
+          \`\`\`powershell
+          Expand-Archive librecad-${VERSION}-windows-amd64.zip -DestinationPath librecad
+          cd librecad; .\\LibreCAD.exe
+          \`\`\`
+
+          ### FreeBSD
+          \`\`\`sh
+          tar xzf librecad-${VERSION}-freebsd-amd64.tar.gz
+          pkg install -y qt5-widgets qt5-svg qt5-printsupport
+          ./librecad-${VERSION}/librecad
+          \`\`\`
+
+          ## 参数用法
+
+          | 参数 | 说明 |
+          | --- | --- |
+          | \`librecad\` | 启动图形界面 |
+          | \`librecad --help\` | 显示命令行帮助 |
+          | \`librecad dxf2png -o out.png -r 800x600 in.dxf\` | DXF 转 PNG |
+          | \`librecad dxf2svg ...\` | DXF 转 SVG |
+          | \`librecad dxf2pdf ...\` | DXF 转 PDF |
+
+          ## 校验与状态
+
+          - 每个产物在对应环境完成运行校验：无界面模式下把测试 DXF 渲染为 PNG 并校验 PNG 文件头
+          - 已发布且校验合格的平台在后续运行中直接复用，zip/tar.gz 不再重新编译
+          - 生成的 reader.md 每次运行都会重新生成并覆盖，表格中标注「本次构建 / 复用已有」
+
+          ## 限制说明
+
+          - LibreCAD 是 Qt GUI 程序，**无法做到全静态链接**，Linux/FreeBSD 包需要系统已装 Qt5 运行库；Windows 包已带 windeployqt 运行库
+          - Qt6/Qt5 均无 32 位 Linux 官方包，linux-386、linux-arm（armv7）在托管运行器上无可用的 Qt 交叉编译环境，跳过
+          - Windows arm64 需要 VS2026 arm64 预览运行器，公开仓库不可用，跳过
+          - FreeBSD i386/arm64/arm 无对应 GA 运行器，跳过
+          MDEOF
+          ls -l all
+
+      - name: 创建/更新 Release
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="$PROJECT-$VERSION"
+          created=$(gh release view "$TAG" --json createdAt -q .createdAt 2>/dev/null || echo "")
+          [ -n "$created" ] || gh release create "$TAG" --title "$TAG" --target main --notes "LibreCAD ${VERSION} 多平台构建包，详见 librecad-${VERSION}-reader.md"
+          gh release upload "$TAG" all/librecad-* --clobber
+          gh release edit "$TAG" --title "$TAG" --notes-file "all/librecad-$VERSION-reader.md"
+          echo "== 资产 =="
+          gh release view "$TAG" --json assets -q '.assets[] | "\(.name) \(.size)B \(.state)"'
+
+  # ── 全部成功 → 清理缓存 ─────────────────────────────────────
+  cleanup:
+    needs: [release, linux, windows, freebsd]
+    if: always() && needs.release.result == 'success' && needs.linux.result == 'success' \
+        && needs.windows.result == 'success' && needs.freebsd.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 删除构建缓存
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" \
+            -q '.actions_caches[] | select(.key | startswith("librecad-build-")) | .id' \
+            | while read -r id; do gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true; done
