@@ -176,11 +176,13 @@ jobs:
         run: |
           set -euo pipefail
           TAG="7zip-${VERSION}"
+          FILES=""
+          for f in *.zip *.tar.gz; do [ -e "$f" ] && FILES="$FILES $f"; done
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" *.zip *.tar.gz "7zip-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" $FILES "7zip-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
             gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "7zip-${VERSION}-reader.md"
           else
-            gh release create "$TAG" *.zip *.tar.gz "7zip-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "7zip-${VERSION}-reader.md"
+            gh release create "$TAG" $FILES "7zip-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "7zip-${VERSION}-reader.md"
           fi
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'
       - name: 资产校验
