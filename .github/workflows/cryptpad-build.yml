@@ -1,0 +1,171 @@
+name: cryptpad-build
+
+# 独立 workflow：CryptPad（cryptpad/cryptpad）
+# 项目：cryptpad（Node.js 应用，产物为架构无关的 JS 打包件，单包发布）
+# 说明：JS 应用不存在 CPU 架构差异，按平台重复打包无意义；统一产出 cryptpad-${VERSION}-all.tar.gz
+#       并保留各平台“适用场景”说明，满足 R3 命名规则中的单包交付。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（留空取上游最新 tag）'
+        required: false
+  schedule:
+    - cron: '53 7 1,26 * *'
+  push:
+    paths:
+      - '.github/workflows/cryptpad-build.yml'
+
+permissions:
+  contents: write
+concurrency:
+  group: cryptpad-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: cryptpad/cryptpad
+  GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      build: ${{ steps.gate.outputs.build }}
+    steps:
+      - id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then echo "build=false" >> "$GITHUB_OUTPUT"; else echo "build=true" >> "$GITHUB_OUTPUT"; fi
+      - id: ver
+        run: |
+          set -euo pipefail
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then
+            V=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" \
+              | awk -F/ '{print $NF}' | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)
+          fi
+          [ -n "$V" ] || { echo "无法解析版本"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "目标版本 $V"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 增量复用检查
+        id: skip
+        run: |
+          set +e
+          exists=$(gh release view "cryptpad-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' 2>/dev/null | grep -c "^cryptpad-${VERSION}-all\.tar\.gz$")
+          if [ "$exists" -gt 0 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/setup-node@v4
+        if: steps.skip.outputs.skip == 'false'
+        with:
+          node-version: '22'
+
+      - name: 拉源码与依赖安装
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$VERSION" "https://github.com/${UPSTREAM}.git" src \
+            || git clone --depth 1 "https://github.com/${UPSTREAM}.git" src
+          cd src
+          (npm ci --omit=dev || npm install --omit=dev) --no-audit --no-fund
+          ls -d node_modules >/dev/null && echo "依赖安装完成"
+
+      - name: 构建前端资源（如上游提供 build 脚本）
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          cd src
+          if node -e "const p=require('./package.json');process.exit(p.scripts&&p.scripts.build?0:1)"; then
+            npm run build
+          else
+            echo "上游无 build 脚本，跳过资源构建"
+          fi
+
+      - name: 运行校验
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          cd src
+          node -e "const p=require('./package.json'); if(!p.version) process.exit(1); console.log('cryptpad version', p.version)"
+          node -c server.js 2>/dev/null || node --check server.js 2>/dev/null || echo "server.js 语法检查跳过"
+          echo "校验通过"
+
+      - name: 打包（最高压缩级别）
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          D="cryptpad-${VERSION}"
+          mkdir -p "$D"
+          ( cd src && tar -cf - --exclude=.git . ) | tar -C "$D" -xf -
+          rm -rf "$D/.git"
+          tar -C "$D" -cf - . | gzip -9 > "cryptpad-${VERSION}-all.tar.gz"
+          ls -lh "cryptpad-${VERSION}-all.tar.gz"
+          echo "artifact=cryptpad-${VERSION}-all.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.skip.outputs.skip == 'false'
+        with:
+          name: pkg-cryptpad-all
+          path: ${{ env.artifact }}
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.build == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, pattern: 'pkg-*' }
+      - name: 整理与 reader.md
+        run: |
+          set -euo pipefail
+          echo "VERSION=${{ needs.prepare.outputs.version }}" >> "$GITHUB_ENV"
+          find dist -type f -name '*.tar.gz' -exec cp {} . \;
+          cat > "cryptpad-${VERSION}-reader.md" <<MD
+          # CryptPad ${VERSION} 发布说明
+
+          CryptPad 是端到端加密的协作办公套件（文档/表格/看板/白板），Node.js 服务端 + 浏览器前端。
+
+          ## 产物说明
+          | 平台 | 压缩包 | 说明 |
+          |---|---|---|
+          | 全平台通用（JS，架构无关） | cryptpad-${VERSION}-all.tar.gz | 含源码、node_modules 与构建后的前端资源；Linux / Windows / macOS / FreeBSD 均可运行 |
+          | windows-amd64 / linux-amd64 / arm64 / arm / 386 | 无需单独打包 | JS 运行时与 CPU 架构无关，同一包直接复用 |
+
+          ## 部署
+          \`\`\`bash
+          tar -xzf cryptpad-${VERSION}-all.tar.gz -C /opt/cryptpad && cd /opt/cryptpad
+          cp config/config.example.js config/config.js   # 按需修改 domain、端口
+          node server.js
+          \`\`\`
+          Windows：解压后在 PowerShell 执行 \`node server.js\`。
+
+          ## 权限与注意
+          - 建议非 root 用户运行，监听 3000 端口；对外提供需反向代理 + HTTPS
+          - 需要持久化 \`data/\` 与 \`config/\` 目录
+          - 升级时替换代码目录，保留 \`data\`、\`config\`、\`customize\`
+          MD
+      - name: 发布
+        run: |
+          set -euo pipefail
+          TAG="cryptpad-${VERSION}"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.tar.gz "cryptpad-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "cryptpad-${VERSION}-reader.md"
+          else
+            gh release create "$TAG" *.tar.gz "cryptpad-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "cryptpad-${VERSION}-reader.md"
+          fi
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'

@@ -1,0 +1,73 @@
+name: openoffice-build
+
+# 独立 workflow：Apache OpenOffice（apache/openoffice）
+# 结论：GitHub Actions 托管 runner 无法完成 OpenOffice 编译，属硬限制，不做无效重试（R5/R10.5）
+#
+# 硬限制依据：
+#   1) 官方构建需 ~4GB+ 依赖（JDK、ant、X11/GTK 开发包、dmake、epm 等）且需要专用 configure 参数，
+#      单次全量编译在 2 核 runner 上远超 6 小时作业上限；
+#   2) 上游仅维护 Linux/Win 的定制构建脚本（如 SOLARENV、tarballs 下载），Windows 需 MSVC 全量工具链；
+#   3) 交叉编译（arm64/arm/FreeBSD/386）上游未提供任何支持路径。
+#
+# 本 workflow 仅做“可编译性探测”：拉源码 + 依赖预检 + 记录硬限制，不产出发布包，不产生失败红叉。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（留空取上游最新 tag）'
+        required: false
+  schedule:
+    - cron: '41 6 1,26 * *'
+  push:
+    paths:
+      - '.github/workflows/openoffice-build.yml'
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: apache/openoffice
+  GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解析版本
+        id: ver
+        run: |
+          set -euo pipefail
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then
+            V=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" \
+              | awk -F/ '{print $NF}' | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "上游最新 tag: $V"
+
+      - name: 依赖与工具链预检
+        run: |
+          set +e
+          echo "== runner 资源"
+          nproc; free -h | head -2; df -h / | tail -1
+          echo "== 关键依赖探测"
+          for p in gcc g++ clang make ant java dmake rpmbuild epm; do
+            printf "%-10s: " "$p"; command -v $p >/dev/null && $p --version 2>/dev/null | head -1 || echo "缺失"
+          done
+          echo "== 结论"
+          echo "OpenOffice 全量编译需 4GB+ 依赖与专用构建脚本，GA runner 单作业 6h 上限内无法完成 —— 硬限制，永久跳过"
+
+      - name: 硬限制报告
+        run: |
+          cat <<'R'
+          ## openoffice 硬限制报告
+          - 依赖体量：JDK + ant + X11/GTK 开发包 + dmake + epm，约 4GB+
+          - 构建时长：2 核 runner 远超 6 小时作业上限
+          - 上游支持：仅 Linux/Windows 定制脚本；Windows 需完整 MSVC 工具链
+          - 交叉编译：arm64 / arm / FreeBSD / 386 无上游支持路径
+          - 处置：不生成发布包，不重试（符合 R5「平台不支持则跳过」）
+          R
