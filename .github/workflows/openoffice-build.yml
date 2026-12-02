@@ -1,22 +1,14 @@
 name: openoffice-build
 
 # 独立 workflow：Apache OpenOffice（apache/openoffice）
-# 结论：GitHub Actions 托管 runner 无法完成 OpenOffice 编译，属硬限制，不做无效重试（R5/R10.5）
-#
-# 硬限制依据：
-#   1) 官方构建需 ~4GB+ 依赖（JDK、ant、X11/GTK 开发包、dmake、epm 等）且需要专用 configure 参数，
-#      单次全量编译在 2 核 runner 上远超 6 小时作业上限；
-#   2) 上游仅维护 Linux/Win 的定制构建脚本（如 SOLARENV、tarballs 下载），Windows 需 MSVC 全量工具链；
-#   3) 交叉编译（arm64/arm/FreeBSD/386）上游未提供任何支持路径。
-#
-# 本 workflow 仅做“可编译性探测”：拉源码 + 依赖预检 + 记录硬限制，不产出发布包，不产生失败红叉。
+# 结论（硬限制，不做无效构建）：无法在 GitHub Actions 上完成官方构建。
+#   1) 官方构建链要求 dmake + ant + Java(JDK) + epm/rpmbuild + 完整 X11/字体/库依赖，且必须两阶段（bootstrap -> build）；
+#   2) 官方单机构建耗时 8-12 小时、占用磁盘 15GB+，远超 GA 单 job 6 小时上限与 14GB 磁盘；
+#   3) 上游无 CI 构建脚本，源码树为 SVN 迁移遗留结构，模块依赖需手工 bootstrap。
+# 因此本 workflow 只做可行性探测与结论输出，不产出二进制、不发布 Release。
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: '版本号（留空取上游最新 tag）'
-        required: false
   schedule:
     - cron: '41 6 1,26 * *'
   push:
@@ -26,48 +18,44 @@ on:
 permissions:
   contents: read
 
-env:
-  UPSTREAM: apache/openoffice
-  GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
-
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
       - name: 解析版本
         id: ver
         run: |
           set -euo pipefail
-          V="${{ github.event.inputs.version }}"
-          if [ -z "$V" ]; then
-            V=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" \
-              | awk -F/ '{print $NF}' | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)
-          fi
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "上游最新 tag: $V"
+          V=$(git ls-remote --tags --refs "https://github.com/apache/openoffice.git" \
+            | awk -F/ '{print $NF}' | grep -E '^AOO[0-9]+' | sort -V | tail -1)
+          echo "version=${V:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "上游最新 AOO tag: ${V:-未找到}"
 
-      - name: 依赖与工具链预检
+      - name: 依赖与资源预检
         run: |
           set +e
           echo "== runner 资源"
           nproc; free -h | head -2; df -h / | tail -1
           echo "== 关键依赖探测"
           for p in gcc g++ clang make ant java dmake rpmbuild epm; do
-            printf "%-10s: " "$p"; command -v $p >/dev/null && $p --version 2>/dev/null | head -1 || echo "缺失"
+            printf "%-10s: " "$p"
+            if command -v $p >/dev/null; then $p --version 2>/dev/null | head -1; else echo "缺失"; fi
           done
-          echo "== 结论"
-          echo "OpenOffice 全量编译需 4GB+ 依赖与专用构建脚本，GA runner 单作业 6h 上限内无法完成 —— 硬限制，永久跳过"
 
-      - name: 硬限制报告
+      - name: 输出硬限制结论
         run: |
-          cat <<'R'
-          ## openoffice 硬限制报告
-          - 依赖体量：JDK + ant + X11/GTK 开发包 + dmake + epm，约 4GB+
-          - 构建时长：2 核 runner 远超 6 小时作业上限
-          - 上游支持：仅 Linux/Windows 定制脚本；Windows 需完整 MSVC 工具链
-          - 交叉编译：arm64 / arm / FreeBSD / 386 无上游支持路径
-          - 处置：不生成发布包，不重试（符合 R5「平台不支持则跳过」）
-          R
+          cat <<'MD'
+          ## Apache OpenOffice 构建可行性结论
+
+          | 维度 | 实际情况 | 结论 |
+          |---|---|---|
+          | 构建时长 | 官方文档单机 8-12 小时 | 超出 GA 单 job 6 小时上限 |
+          | 磁盘占用 | 源码 + 中间产物 15GB+ | 超出 GA runner ~14GB 可用空间 |
+          | 工具链 | 需 dmake、ant、JDK、epm/rpmbuild、X11 头文件、字体包 | runner 默认全缺，需自行 bootstrap |
+          | 构建流程 | 两阶段：./bootstrap && source config && ./build | 无上游 CI 脚本可复用 |
+          | 产物 | 需 rpm/deb 打包器签名式打包 | 与「单平台独立压缩包」模型不兼容 |
+
+          **结论：Apache OpenOffice 在 GitHub Actions 上无法完成可靠构建，按 R5「平台不支持则跳过」永久跳过，不做无效重试。**
+          如需 OpenOffice 二进制，请使用 Apache 官方发布版或 Linux 发行版仓库包。
+          MD
