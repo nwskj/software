@@ -167,7 +167,7 @@ jobs:
           set(Boost_FOUND TRUE)
           if(NOT TARGET Boost::headers)
             add_library(Boost::headers INTERFACE IMPORTED)
-            set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "$PWD/boost")
+            set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "/usr/include")
           endif()
           if(NOT TARGET Boost::boost)
             add_library(Boost::boost INTERFACE IMPORTED)
@@ -336,6 +336,7 @@ jobs:
           MSYS_NO_PATHCONV: "1"
         run: |
           set -e
+          ROOT=$(pwd -W)
           mkdir -p dist boost-cmake
           cat > boost-cmake/BoostConfig.cmake <<EOF
           set(Boost_VERSION_STRING "1.87.0")
@@ -343,7 +344,7 @@ jobs:
           set(Boost_FOUND TRUE)
           if(NOT TARGET Boost::headers)
             add_library(Boost::headers INTERFACE IMPORTED)
-            set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "$PWD/boost")
+            set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "$ROOT/boost")
           endif()
           if(NOT TARGET Boost::boost)
             add_library(Boost::boost INTERFACE IMPORTED)
@@ -360,9 +361,9 @@ jobs:
           EOFV
           cmake -S . -B generated -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_CXX_FLAGS="/D_USE_MATH_DEFINES /utf-8" \
-            -DBoost_DIR="$PWD/boost-cmake" \
-            -DFREETYPE_INCLUDE_DIRS="$PWD/freetype-2.13.3/include" \
-            -DFREETYPE_LIBRARY="$PWD/ft-build/Release/freetype.lib"
+            -DBoost_DIR="$ROOT/boost-cmake" \
+            -DFREETYPE_INCLUDE_DIRS="$ROOT/freetype-2.13.3/include" \
+            -DFREETYPE_LIBRARY="$ROOT/ft-build/Release/freetype.lib"
           cmake --build generated --config Release --parallel
 
       - name: 定位产物并部署 Qt 运行库
