@@ -162,7 +162,7 @@ jobs:
           [ -f "$B" ] || { echo "找不到可执行文件"; ls -l "$D" "$D/bin" 2>/dev/null; exit 1; }
           case "$VERIFY" in
             native)
-              out=$("$B" -version 2>&1); echo "$out" | head -3; echo "$out" | grep -q "ffmpeg version ${VERSION}" ;;
+              out=$("$B" -version 2>&1); echo "$out" | head -3; echo "$out" | grep -qE "ffmpeg version (n)?${VERSION}" ;;
             qemu-i386|qemu-aarch64|qemu-arm)
               sudo apt-get install -y -qq qemu-user-static >/dev/null
               out=$("${VERIFY}-static" "$B" -version 2>&1); echo "$out" | head -3; echo "$out" | grep -q "ffmpeg version" ;;
@@ -230,6 +230,7 @@ jobs:
             pkg install -y gmake nasm git
           run: |
             set -e
+            VERSION="${{ needs.prepare.outputs.version }}"
             git clone --depth 1 --branch "n${VERSION}" https://github.com/FFmpeg/FFmpeg.git src
             cd src
             ./configure --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
@@ -239,7 +240,7 @@ jobs:
             gmake -j"$(sysctl -n hw.ncpu)"
             gmake install
             "${{ github.workspace }}/ffmpeg-${VERSION}/bin/ffmpeg" -version
-            "${{ github.workspace }}/ffmpeg-${VERSION}/bin/ffmpeg" -version | grep -q "ffmpeg version ${VERSION}"
+            "${{ github.workspace }}/ffmpeg-${VERSION}/bin/ffmpeg" -version | grep -qE "ffmpeg version (n)?${VERSION}"
 
       - name: 打包（最高压缩级别）
         if: steps.skip.outputs.skip == 'false'
