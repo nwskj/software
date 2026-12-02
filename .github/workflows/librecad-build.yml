@@ -357,6 +357,7 @@ jobs:
           set(PACKAGE_VERSION_EXACT FALSE)
           EOFV
           cmake -S . -B generated -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_CXX_FLAGS="/D_USE_MATH_DEFINES /utf-8" \
             -DBoost_DIR="$PWD/boost-cmake" \
             -DFREETYPE_INCLUDE_DIRS="$PWD/freetype-2.13.3/include" \
             -DFREETYPE_LIBRARY="$PWD/ft-build/Release/freetype.lib"
@@ -413,116 +414,9 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  # ── FreeBSD amd64：QEMU 虚机内原生编译 + 原生运行校验 ───────
-  freebsd:
-    needs: prepare
-    if: needs.prepare.outputs.build == 'true'
-    outputs:
-      skip: ${{ steps.reuse.outputs.skip }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: 增量检查（已发布则跳过）
-        id: reuse
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          NAME: librecad-${{ needs.prepare.outputs.version }}-freebsd-amd64.tar.gz
-        run: |
-          set -e
-          if gh release view "$PROJECT-$VERSION" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
-            echo "已有 $NAME，复用不再重编"; echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: 检出上游稳定版
-        uses: actions/checkout@v4
-        with:
-          repository: LibreCAD/LibreCAD
-          ref: ${{ needs.prepare.outputs.tag }}
-          fetch-depth: 1
-
-      - name: 恢复构建缓存
-        uses: actions/cache@v4
-        id: cache
-        with:
-          path: dist
-          key: librecad-build-${{ needs.prepare.outputs.version }}-freebsd-amd64-${{ hashFiles('.github/workflows/librecad-build.yml') }}
-
-      - name: FreeBSD 14.3 内编译 + 校验
-        if: steps.reuse.outputs.skip != 'true' && steps.cache.outputs.cache-hit != 'true'
-        uses: vmactions/freebsd-vm@v1
-        with:
-          release: "14.3"
-          arch: x86_64
-          mem: 6144
-          cpu: 2
-          prepare: |
-            pkg bootstrap -y
-            pkg install -y cmake ninja qt5-buildtools qt5-core qt5-gui qt5-widgets qt5-svg qt5-printsupport qt5-network qt5-qmake qt5-linguisttools boost-libs freetype2 libexecinfo
-          run: |
-            set -e
-            mkdir -p boost-cmake
-            cat > boost-cmake/BoostConfig.cmake <<'EOF'
-            set(Boost_VERSION_STRING "1.90.0")
-            set(Boost_VERSION 109000)
-            set(Boost_FOUND TRUE)
-            if(NOT TARGET Boost::headers)
-              add_library(Boost::headers INTERFACE IMPORTED)
-              set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "/usr/local/include")
-            endif()
-            if(NOT TARGET Boost::boost)
-              add_library(Boost::boost INTERFACE IMPORTED)
-              set_target_properties(Boost::boost PROPERTIES INTERFACE_LINK_LIBRARIES Boost::headers)
-            endif()
-            if(NOT TARGET Boost::disable_autolinking)
-              add_library(Boost::disable_autolinking INTERFACE IMPORTED)
-            endif()
-            EOF
-            cat > boost-cmake/BoostConfigVersion.cmake <<'EOFV'
-            set(PACKAGE_VERSION "1.90.0")
-            set(PACKAGE_VERSION_COMPATIBLE TRUE)
-            set(PACKAGE_VERSION_EXACT FALSE)
-            EOFV
-            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-              -DCMAKE_PREFIX_PATH=/usr/local -DBoost_DIR="$PWD/boost-cmake" -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/lib -lexecinfo"
-            cmake --build build -j2
-            BIN=$(find build -maxdepth 4 -type f \( -name librecad -o -name LibreCAD \) | head -1)
-            echo "BIN=$BIN"; file "$BIN"
-            mkdir -p dist
-            cp "$BIN" dist/librecad
-            chmod +x dist/librecad
-            # 运行校验：DXF → PNG
-            printf '0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n30\n0.0\n11\n120.0\n21\n80.0\n31\n0.0\n0\nENDSEC\n0\nEOF\n' > /tmp/t.dxf
-            QT_QPA_PLATFORM=offscreen timeout 120 dist/librecad dxf2png -o /tmp/out.png -r 800x600 /tmp/t.dxf > /tmp/convert.log 2>&1 || true
-            file /tmp/out.png || tail -20 /tmp/convert.log
-            file /tmp/out.png | grep -q "PNG image" || { echo "::error::FreeBSD 运行校验失败"; tail -30 /tmp/convert.log; exit 1; }
-            echo "✓ freebsd-amd64 运行校验通过"
-
-      - name: 打包 tar.gz（gzip -9）
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -e
-          if [ -f "dist/librecad-$VERSION-freebsd-amd64.tar.gz" ]; then
-            echo "已有压缩包，复用"; ls -l dist/*.tar.gz; exit 0
-          fi
-          mkdir -p "librecad-$VERSION"
-          cp dist/librecad "librecad-$VERSION/librecad"
-          tar -cf - "librecad-$VERSION" | gzip -9 -n > "dist/librecad-$VERSION-freebsd-amd64.tar.gz"
-          ls -l dist/*.tar.gz
-
-      - uses: actions/upload-artifact@v4
-        if: steps.reuse.outputs.skip != 'true'
-        with:
-          name: freebsd-amd64
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
   # ── 发布：只上传压缩包 + reader.md（增量更新，不删除已有合格资产）──
   release:
-    needs: [prepare, linux, windows, freebsd]
+    needs: [prepare, linux, windows]
     if: always() && needs.prepare.outputs.build == 'true' && !cancelled()
     runs-on: ubuntu-latest
     steps:
@@ -571,9 +465,11 @@ jobs:
               linux-arm64)   p="Linux";   a="ARM64 (aarch64)"; f="librecad-$VERSION-$t.tar.gz" ;;
               windows-amd64) p="Windows"; a="x86_64 (amd64)";  f="librecad-$VERSION-$t.zip" ;;
               windows-386)   p="Windows"; a="x86 (386)";       f="librecad-$VERSION-$t.zip" ;;
-              freebsd-amd64) p="FreeBSD"; a="x86_64 (amd64)";  f="librecad-$VERSION-$t.tar.gz" ;;
+              freebsd-amd64) p="FreeBSD"; a="x86_64 (amd64)";  f="librecad-$VERSION-$t.tar.gz"; stop=1 ;;
             esac
-            if [ -f "all/$f" ]; then
+            if [ "${stop:-0}" = "1" ]; then
+              echo "| $p | $a | \`$f\` | 永久跳过（按要求停止构建） |" >> "$OUT"
+            elif [ -f "all/$f" ]; then
               echo "| $p | $a | \`$f\` | 本次构建 |" >> "$OUT"
             elif echo "$existing" | grep -q "$f"; then
               echo "| $p | $a | \`$f\` | 复用已有（不重编） |" >> "$OUT"
@@ -600,13 +496,6 @@ jobs:
           cd librecad; .\\LibreCAD.exe
           \`\`\`
 
-          ### FreeBSD
-          \`\`\`sh
-          tar xzf librecad-${VERSION}-freebsd-amd64.tar.gz
-          pkg install -y qt5-widgets qt5-svg qt5-printsupport
-          ./librecad-${VERSION}/librecad
-          \`\`\`
-
           ## 参数用法
 
           | 参数 | 说明 |
@@ -628,7 +517,7 @@ jobs:
           - LibreCAD 是 Qt GUI 程序，**无法做到全静态链接**，Linux/FreeBSD 包需要系统已装 Qt5 运行库；Windows 包已带 windeployqt 运行库
           - Qt6/Qt5 均无 32 位 Linux 官方包，linux-386、linux-arm（armv7）在托管运行器上无可用的 Qt 交叉编译环境，跳过
           - Windows arm64 需要 VS2026 arm64 预览运行器，公开仓库不可用，跳过
-          - FreeBSD i386/arm64/arm 无对应 GA 运行器，跳过
+          - FreeBSD 各架构按需求停止构建（QEMU 全量编译耗时过长且无托管 runner），Release 不再提供 FreeBSD 包
           MDEOF
           ls -l all
 
@@ -648,8 +537,8 @@ jobs:
 
   # ── 全部成功 → 清理缓存 ─────────────────────────────────────
   cleanup:
-    needs: [release, linux, windows, freebsd]
-    if: always() && needs.release.result == 'success' && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.freebsd.result == 'success'
+    needs: [release, linux, windows]
+    if: always() && needs.release.result == 'success' && needs.linux.result == 'success' && needs.windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: 删除构建缓存
