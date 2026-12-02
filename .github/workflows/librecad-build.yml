@@ -366,7 +366,7 @@ jobs:
           set(PACKAGE_VERSION_EXACT FALSE)
           EOFV
           cmake -S . -B generated -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-            -DCMAKE_CXX_FLAGS="/D_USE_MATH_DEFINES /utf-8 /EHsc" \
+            -DCMAKE_CXX_FLAGS="/D_USE_MATH_DEFINES /utf-8 /EHsc /I$ROOT/boost" \
             -DBoost_DIR="$ROOT/boost-cmake" \
             -DFREETYPE_INCLUDE_DIRS="$ROOT/freetype-2.13.3/include" \
             -DFREETYPE_LIBRARY="$ROOT/ft-build/Release/freetype.lib"
