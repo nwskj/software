@@ -2,7 +2,11 @@ name: 7zip-build
 
 # 独立 workflow：只编译 7-Zip（ip7z/7zip），不影响仓库内其他 workflow
 # 项目：7zip（C++，上游 makefile.gcc 构建 7zz）
-# 硬限制（R5 允许跳过）：7-Zip 官方 makefile 只覆盖 x86/x64 e gcc；arm64/arm/FreeBSD 无官方构建路径 → 跳过
+# 平台：linux(amd64/386/arm64/arm) + windows(amd64/386，MSVC) + freebsd-amd64(VM)
+# 硬限制（R5 允许跳过）：freebsd-arm64 / freebsd-arm / freebsd-386 无可用 runner/VM 镜像（vmactions 仅提供 x86_64）→ 跳过
+
+# 说明：7-Zip 的 makefile.gcc 通过 CXX/CC 变量控制工具链，可用
+#   CXX=aarch64-linux-gnu-g++ / arm-linux-gnueabihf-g++ / g++ -m32 完成交叉编译，默认不启用汇编(USE_ASM 未定义)
 
 on:
   workflow_dispatch:
@@ -64,13 +68,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-amd64, pkg: tar, verify: native, cxx: g++, cross: "" }
+          - { name: linux-amd64, pkg: tar, verify: native,       cc: gcc,      cxx: g++,      arch2: "" }
+          - { name: linux-386,   pkg: tar, verify: qemu-i386,    cc: "gcc -m32", cxx: "g++ -m32", arch2: "" }
+          - { name: linux-arm64, pkg: tar, verify: qemu-aarch64, cc: aarch64-linux-gnu-gcc, cxx: aarch64-linux-gnu-g++, arch2: "" }
+          - { name: linux-arm,   pkg: tar, verify: qemu-arm,     cc: arm-linux-gnueabihf-gcc, cxx: arm-linux-gnueabihf-g++, arch2: "" }
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       NAME: ${{ matrix.name }}
       PKG: ${{ matrix.pkg }}
       VERIFY: ${{ matrix.verify }}
-      CROSS: ${{ matrix.cross }}
+      MYCC: ${{ matrix.cc }}
+      MYCXX: ${{ matrix.cxx }}
     steps:
       - uses: actions/checkout@v4
       - name: 增量复用检查
@@ -96,7 +104,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "b/$NAME"
-          make -j"$(nproc)" -f makefile.gcc O="b/$NAME" || true
+          LDF="-static"
+          case "$NAME" in
+            linux-arm64) sudo apt-get install -y -qq gcc-aarch64-linux-gnu g++-aarch64-linux-gnu >/dev/null ;;
+            linux-arm)   sudo apt-get install -y -qq gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf >/dev/null ;;
+            linux-386)   sudo apt-get install -y -qq gcc-multilib g++-multilib >/dev/null ;;
+          esac
+          make -j"$(nproc)" -f makefile.gcc O="b/$NAME" CC="$MYCC" CXX="$MYCXX" LDFLAGS="$LDF" || true
           BIN=$(find "$GITHUB_WORKSPACE/src" -maxdepth 8 -type f \( -name '7zz' -o -name '7zz.exe' \) | head -1)
           [ -n "$BIN" ] || { echo "未找到 7zz 产物"; find "$GITHUB_WORKSPACE/src" -name '7zz*' | head; exit 1; }
           D="$GITHUB_WORKSPACE/7zip-${VERSION}"; mkdir -p "$D"
@@ -107,12 +121,16 @@ jobs:
         run: |
           set -euo pipefail
           B=$(ls "$GITHUB_WORKSPACE/7zip-${VERSION}"/7zz* | head -1)
-          if [ "$VERIFY" = native ]; then
-            "$B" -h >/dev/null 2>&1 || "$B" -version >/dev/null 2>&1 || exit 1
-            "$B" -version 2>/dev/null | head -3 || true
-          else
-            file "$B"
-          fi
+          case "$VERIFY" in
+            native)
+              "$B" -h >/dev/null 2>&1 || "$B" -version >/dev/null 2>&1 || exit 1 ;;
+            qemu-i386|qemu-aarch64|qemu-arm)
+              sudo apt-get install -y -qq qemu-user-static >/dev/null
+              out=$("${VERIFY}-static" "$B" 2>&1 | head -5)
+              echo "$out"; echo "$out" | grep -qi "7-Zip" || { echo "qemu 运行校验失败"; exit 1; } ;;
+            header)
+              file "$B"; file "$B" | grep -qi "PE32" ;;
+          esac
           echo "校验通过: $NAME"
       - name: 打包
         if: steps.skip.outputs.skip == 'false'
@@ -130,6 +148,61 @@ jobs:
         with:
           name: pkg-${{ matrix.name }}
           path: ${{ env.artifact }}
+          if-no-files-found: error
+
+  build-freebsd:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: freebsd-amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: 增量复用检查
+        id: skip
+        run: |
+          set +e
+          VERSION="${{ needs.prepare.outputs.version }}"
+          exists=$(gh release view "7zip-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' 2>/dev/null | grep -c "^7zip-${VERSION}-freebsd-amd64\.tar\.gz$")
+          if [ "$exists" -gt 0 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: FreeBSD 14.3 内编译 + 校验
+        if: steps.skip.outputs.skip == 'false'
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.3'
+          usesh: true
+          prepare: |
+            pkg install -y gmake git
+          run: |
+            set -e
+            VERSION="${{ needs.prepare.outputs.version }}"
+            git clone --depth 1 --branch "$VERSION" https://github.com/ip7z/7zip.git src
+            cd src/CPP/7zip/Bundles/Alone2
+            mkdir -p b/freebsd-amd64
+            gmake -f makefile.gcc O=b/freebsd-amd64 CC=cc CXX=c++ MY_LIBS=-lpthread
+            ls -l b/freebsd-amd64/
+            b/freebsd-amd64/7zz 2>&1 | head -5
+            b/freebsd-amd64/7zz 2>&1 | grep -qi "7-Zip"
+            OUT="${{ github.workspace }}/7zip-${VERSION}"
+            mkdir -p "$OUT"
+            cp b/freebsd-amd64/7zz "$OUT/"
+            chmod +x "$OUT/7zz"
+
+      - name: 打包（最高压缩级别）
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          tar -C "7zip-${VERSION}" -cf - . | gzip -9 > "7zip-${VERSION}-freebsd-amd64.tar.gz"
+          ls -l "7zip-${VERSION}-freebsd-amd64.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.skip.outputs.skip == 'false'
+        with:
+          name: pkg-freebsd-amd64
+          path: 7zip-${{ needs.prepare.outputs.version }}-freebsd-amd64.tar.gz
           if-no-files-found: error
 
   build-windows:
@@ -214,8 +287,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [prepare, build, build-windows]
-    if: needs.prepare.outputs.build == 'true' && needs.build.result == 'success' && needs.build-windows.result == 'success'
+    needs: [prepare, build, build-freebsd, build-windows]
+    if: needs.prepare.outputs.build == 'true' && needs.build.result == 'success' && needs.build-windows.result == 'success' && needs.build-freebsd.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -241,7 +314,11 @@ jobs:
                     | linux-amd64 | 7zip-${VERSION}-linux-amd64.tar.gz | x86_64 Linux（gcc 构建） |
                     | windows-amd64 | 7zip-${VERSION}-windows-amd64.zip | 64 位 Windows（MSVC 构建） |
                     | windows-386 | 7zip-${VERSION}-windows-386.zip | 32 位 Windows（MSVC 构建） |
-                                                            | windows-arm64 / freebsd-* / linux-arm / linux-386 | 暂不提供 | 官方 makefile 无对应构建路径（硬限制） |
+                    | linux-386 | 7zip-${VERSION}-linux-386.tar.gz | 32 位 Linux |
+                    | linux-arm64 | 7zip-${VERSION}-linux-arm64.tar.gz | ARM64 Linux |
+                    | linux-arm | 7zip-${VERSION}-linux-arm.tar.gz | ARMv7 32 位 Linux |
+                    | freebsd-amd64 | 7zip-${VERSION}-freebsd-amd64.tar.gz | FreeBSD 14.x 64 位 |
+                                                            | windows-arm64 / freebsd-arm64 / freebsd-arm / freebsd-386 | 暂不提供 | 无可用 runner/VM 镜像（硬限制） |
 
                     ## 使用
                     \`\`\`bash
@@ -274,13 +351,13 @@ jobs:
           TAG="7zip-${VERSION}"
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > have.txt
           ok=1
-          for t in linux-amd64 windows-amd64 windows-386; do
+          for t in linux-amd64 linux-386 linux-arm64 linux-arm windows-amd64 windows-386 freebsd-amd64; do
             case "$t" in windows-*) want="7zip-${VERSION}-${t}.zip";; *) want="7zip-${VERSION}-${t}.tar.gz";; esac
             grep -qx "$want" have.txt && echo "OK $want" || { echo "缺失 $want"; ok=0; }
           done
           [ "$ok" = 1 ] || exit 1
   cleanup:
-    needs: [prepare, build, build-windows, release]
+    needs: [prepare, build, build-freebsd, build-windows, release]
     if: needs.release.result == 'success'
     runs-on: ubuntu-24.04
     steps:
