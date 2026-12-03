@@ -361,11 +361,13 @@ jobs:
               --without-openssl --without-gnutls --without-libnettle --without-libgmp \
               CFLAGS="-O2" CXXFLAGS="-O2"
             gmake -j"$(sysctl -n hw.ncpu)"
-            ./src/aria2c --version | head -3
-            ./src/aria2c --version | grep -i aria2
-            mkdir -p "${{ github.workspace }}/aria2-${VERSION}"
-            cp src/aria2c "${{ github.workspace }}/aria2-${VERSION}/"
-            chmod +x "${{ github.workspace }}/aria2-${VERSION}/aria2c"
+            # 注意：不能 `--version | head`（head 提前关管道会给 aria2c 发 SIGPIPE，set -e 直接判失败）
+            ./src/aria2c --version > ver.txt 2>&1 || { echo "aria2c 启动失败 rc=$?"; ldd ./src/aria2c || true; exit 1; }
+            sed -n '1,4p' ver.txt
+            grep -qi aria2 ver.txt
+            mkdir -p "${{ github.workspace }}/aria2-${{ needs.prepare.outputs.version }}"
+            cp src/aria2c "${{ github.workspace }}/aria2-${{ needs.prepare.outputs.version}/"
+            chmod +x "${{ github.workspace }}/aria2-${{ needs.prepare.outputs.version}/aria2c"
       - name: 打包
         if: steps.skip.outputs.skip == 'false'
         run: |
