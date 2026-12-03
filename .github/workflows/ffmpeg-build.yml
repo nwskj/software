@@ -120,10 +120,16 @@ jobs:
 
       - name: 安装 llvm-mingw（仅 windows-arm64）
         if: steps.skip.outputs.skip == 'false' && matrix.name == 'windows-arm64'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          URL=$(curl -s https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest \
-            | python3 -c "import sys,json;d=json.load(sys.stdin);print([a['browser_download_url'] for a in d['assets'] if 'ubuntu' in a['name'] and 'x86_64' in a['name']][0])")
+          # 优先用已知可用的固定版本，避免未鉴权 API 限流（返回 dict 无 assets 字段）
+          URL="https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          if ! curl -fsIL "$URL" >/dev/null 2>&1; then
+            URL=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest \
+              | python3 -c "import sys,json;d=json.load(sys.stdin);print([a['browser_download_url'] for a in d.get('assets',[]) if 'ubuntu' in a['name'] and 'x86_64' in a['name']][0])")
+          fi
           echo "下载 $URL"
           curl -sL "$URL" | tar xJ
           DIR=$(ls -d llvm-mingw-* | head -1)
