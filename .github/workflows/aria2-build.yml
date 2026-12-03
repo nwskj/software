@@ -129,6 +129,15 @@ jobs:
           grep -q '"128", 1, 128' src/OptionHandlerFactory.cc
           grep -q '"1K", 1024, 1_g' src/OptionHandlerFactory.cc
           grep -q '#ifdef HAVE_OPENSSL' src/Platform.cc
+      - name: 目标架构静态 zlib（交叉构建必需）
+        if: steps.skip.outputs.skip == 'false' && matrix.host != ''
+        run: |
+          set -euo pipefail
+          curl -sL https://zlib.net/zlib-1.3.1.tar.gz | tar xz
+          cd zlib-1.3.1
+          CC="$MYCC" CFLAGS="-O2 -fPIC" ./configure --static --prefix="$GITHUB_WORKSPACE/zlib-out"
+          make -j"$(nproc)" >/dev/null && make install >/dev/null
+          ls "$GITHUB_WORKSPACE/zlib-out/lib"
       - name: 构建（最小编译 + 静态）
         if: steps.skip.outputs.skip == 'false'
         run: |
@@ -139,8 +148,9 @@ jobs:
             --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
             --without-openssl --without-gnutls --without-libnettle --without-libgmp"
           [ -n "$HOST" ] && ARGS="$ARGS --host=$HOST"
-          CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static" ./configure $ARGS
-          if [ -n "$HOST" ]; then sed -i '/^#define HAVE_ZLIB/d' config.h; fi
+          Z="$GITHUB_WORKSPACE/zlib-out"
+          if [ -n "$HOST" ]; then export CPPFLAGS="-I$Z/include" LDFLAGS="-L$Z/lib -static"; else export LDFLAGS="-static"; fi
+          CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2" CXXFLAGS="-O2" ./configure $ARGS
           make -j"$(nproc)"
           ls -lh src/aria2c
       - name: 校验
@@ -242,6 +252,15 @@ jobs:
           PY
           grep -q '"128", 1, 128' src/OptionHandlerFactory.cc
           grep -q '#ifdef HAVE_OPENSSL' src/Platform.cc
+      - name: 目标架构静态 zlib
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          curl -sL https://zlib.net/zlib-1.3.1.tar.gz | tar xz
+          cd zlib-1.3.1
+          CC="${PREFIX}-gcc" CFLAGS="-O2" ./configure --static --prefix="$GITHUB_WORKSPACE/zlib-out"
+          make -j"$(nproc)" >/dev/null && make install >/dev/null
+          ls "$GITHUB_WORKSPACE/zlib-out/lib"
       - name: 构建（mingw 静态）
         if: steps.skip.outputs.skip == 'false'
         run: |
@@ -252,9 +271,10 @@ jobs:
           ./configure --host="$PREFIX" \
             --disable-bittorrent --disable-websocket --without-sqlite3 --without-libxml2 \
             --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
-            --without-openssl --without-gnutls --without-libnettle --without-libgmp --without-zlib \
-            CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static -static-libgcc -static-libstdc++"
-          sed -i '/^#define HAVE_ZLIB/d' config.h
+            --without-openssl --without-gnutls --without-libnettle --without-libgmp \
+            CPPFLAGS="-I$GITHUB_WORKSPACE/zlib-out/include" \
+            CFLAGS="-O2" CXXFLAGS="-O2" \
+            LDFLAGS="-L$GITHUB_WORKSPACE/zlib-out/lib -static -static-libgcc -static-libstdc++"
           make -j"$(nproc)"
           file src/aria2c.exe
       - name: 校验
@@ -308,8 +328,7 @@ jobs:
             pkg install -y gmake autoconf automake libtool pkgconf gettext-tools git python3 zip
           run: |
             set -ex
-            echo "TAG=${TAG}"
-            git clone --depth 1 --branch "${TAG}" https://github.com/aria2/aria2.git src
+            git clone --depth 1 --branch "${{ needs.prepare.outputs.tag }}" https://github.com/aria2/aria2.git src
             cd src
             python3 - <<'PY'
             import re
