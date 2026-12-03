@@ -144,9 +144,10 @@ jobs:
       - name: 目标架构静态 OpenSSL（HTTPS 支持必需）
         if: steps.skip.outputs.skip == 'false'
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           cd "$GITHUB_WORKSPACE"
-          curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz | tar xz
+          curl -fsSL -o ssl.tgz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz
+          tar xzf ssl.tgz
           cd openssl-3.0.16
           case "$NAME" in
             linux-amd64) TGT=linux-x86_64; PRE=""; EXTRA="" ;;
@@ -155,9 +156,9 @@ jobs:
             linux-arm)   TGT=linux-armv4;   PRE="arm-linux-gnueabihf-"; EXTRA="" ;;
           esac
           if [ -n "$PRE" ]; then
-            ./Configure "$TGT" --cross-compile-prefix="$PRE" --prefix="$GITHUB_WORKSPACE/ssl-out" --libdir=lib no-shared no-tests no-docs $EXTRA
+            perl ./Configure "$TGT" --cross-compile-prefix="$PRE" --prefix="$GITHUB_WORKSPACE/ssl-out" --libdir=lib no-shared no-tests $EXTRA
           else
-            ./Configure "$TGT" --prefix="$GITHUB_WORKSPACE/ssl-out" --libdir=lib no-shared no-tests no-docs $EXTRA
+            perl ./Configure "$TGT" --prefix="$GITHUB_WORKSPACE/ssl-out" --libdir=lib no-shared no-tests $EXTRA
           fi
           make -j"$(nproc)" build_sw >/dev/null
           make install_sw >/dev/null
@@ -294,15 +295,16 @@ jobs:
       - name: 目标架构静态 OpenSSL（mingw）
         if: steps.skip.outputs.skip == 'false'
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           cd "$GITHUB_WORKSPACE"
-          curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz | tar xz
+          curl -fsSL -o ssl.tgz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz
+          tar xzf ssl.tgz
           cd openssl-3.0.16
           case "$NAME" in
             windows-amd64) TGT=mingw64 ;;
             windows-386)   TGT=mingw ;;
           esac
-          ./Configure "$TGT" --cross-compile-prefix="$PREFIX-" --prefix="$GITHUB_WORKSPACE/ssl-out" --libdir=lib no-shared no-tests no-docs
+          perl ./Configure "$TGT" --cross-compile-prefix="$PREFIX-" --prefix="$GITHUB_WORKSPACE/ssl-out" --libdir=lib no-shared no-tests
           make -j"$(nproc)" build_sw >/dev/null
           make install_sw >/dev/null
           ls "$GITHUB_WORKSPACE/ssl-out/lib"
