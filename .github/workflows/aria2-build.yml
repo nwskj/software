@@ -434,7 +434,8 @@ jobs:
           set -euo pipefail
           VERSION="${{ needs.prepare.outputs.version }}"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          find dist -type f -name '*.tar.gz' -exec cp -v {} . \;
+          [ -d dist ] || mkdir -p dist
+          find dist -type f -name '*.tar.gz' -exec cp -v {} . \; || true
           find dist -type f -name '*.zip'    -exec cp -v {} . \;
           for f in *.tar.gz *.zip; do [ -e "$f" ] && echo "包: $f"; done || true
           cat > "aria2-${VERSION}-reader.md" <<MD
