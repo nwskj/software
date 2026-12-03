@@ -400,7 +400,7 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           find dist -type f -name '*.tar.gz' -exec cp -v {} . \;
           find dist -type f -name '*.zip'    -exec cp -v {} . \;
-          ls -l *.tar.gz *.zip 2>/dev/null || echo "无新增包（全部命中增量复用）"
+          for f in *.tar.gz *.zip; do [ -e "$f" ] && echo "包: $f"; done
           cat > "aria2-${VERSION}-reader.md" <<MD
           # aria2 ${VERSION} 定制构建说明
 
@@ -447,8 +447,10 @@ jobs:
           set -euo pipefail
           TAG="aria2-${VERSION}"
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            if ls *.tar.gz *.zip >/dev/null 2>&1; then
-              gh release upload "$TAG" *.tar.gz *.zip "aria2-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
+            FILES=""
+            for f in *.tar.gz *.zip; do [ -e "$f" ] && FILES="$FILES $f"; done
+            if [ -n "$FILES" ]; then
+              gh release upload "$TAG" $FILES "aria2-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
             else
               echo "无新增资产，仅刷新说明"
               gh release upload "$TAG" "aria2-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
