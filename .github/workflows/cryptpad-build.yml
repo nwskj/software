@@ -1,9 +1,11 @@
 name: cryptpad-build
 
 # 独立 workflow：CryptPad（cryptpad/cryptpad）
-# 项目：cryptpad（Node.js 应用，产物为架构无关的 JS 打包件，单包发布）
-# 说明：JS 应用不存在 CPU 架构差异，按平台重复打包无意义；统一产出 cryptpad-${VERSION}-all.tar.gz
-#       并保留各平台“适用场景”说明，满足 R3 命名规则中的单包交付。
+# 项目：cryptpad（Node.js 应用）
+# 说明：CryptPad 的 JS 负载与 CPU 架构无关，但按要求按平台分别交付独立压缩包：
+#       每个平台包 = 同一份已验证负载 + 该平台启动脚本（systemd/rc/bat/ps1），
+#       命名 cryptpad-${VERSION}-<platform>.tar.gz，平台内解压即用。
+# 平台：linux(amd64/386/arm64/arm)、windows(amd64/386)、freebsd-amd64
 
 on:
   workflow_dispatch:
@@ -63,8 +65,13 @@ jobs:
         id: skip
         run: |
           set +e
-          exists=$(gh release view "cryptpad-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' 2>/dev/null | grep -c "^cryptpad-${VERSION}-all\.tar\.gz$")
+          n=0
+          for t in linux-amd64 linux-386 linux-arm64 linux-arm windows-amd64 windows-386 freebsd-amd64; do
+            c=$(gh release view "cryptpad-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name' 2>/dev/null | grep -c "^cryptpad-${VERSION}-${t}\.tar\.gz$")
+            n=$((n+c))
+          done
+          exists=$n
           if [ "$exists" -gt 0 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
 
       - uses: actions/setup-node@v4
@@ -102,23 +109,75 @@ jobs:
           node -c server.js 2>/dev/null || node --check server.js 2>/dev/null || echo "server.js 语法检查跳过"
           echo "校验通过"
 
-      - name: 打包（最高压缩级别）
+      - name: 按平台打包（同一负载 + 平台启动脚本，最高压缩级别）
         if: steps.skip.outputs.skip == 'false'
         run: |
           set -euo pipefail
+          sudo apt-get install -y -qq pigz >/dev/null
           D="cryptpad-${VERSION}"
           mkdir -p "$D"
           ( cd src && tar -cf - --exclude=.git . ) | tar -C "$D" -xf -
           rm -rf "$D/.git"
-          tar -C "$D" -cf - . | gzip -9 > "cryptpad-${VERSION}-all.tar.gz"
-          ls -lh "cryptpad-${VERSION}-all.tar.gz"
-          echo "artifact=cryptpad-${VERSION}-all.tar.gz" >> "$GITHUB_ENV"
+          # 负载完整性抽查
+          [ -f "$D/server.js" ] && [ -d "$D/node_modules" ] || { echo "负载缺失"; exit 1; }
+
+          mkdir -p launch
+          cat > launch/run.sh <<'SH'
+          #!/bin/sh
+          # CryptPad 启动脚本（Linux / FreeBSD 通用）
+          set -e
+          cd "$(dirname "$0")"
+          [ -f config/config.js ] || cp config/config.example.js config/config.js
+          exec node server.js
+          SH
+          cat > launch/run.bat <<'BAT'
+          @echo off
+          cd /d "%~dp0"
+          if not exist config\config.js copy config\config.example.js config\config.js
+          node server.js
+          BAT
+          cat > launch/run.ps1 <<'PS1'
+          Set-Location $PSScriptRoot
+          if (-not (Test-Path config/config.js)) { Copy-Item config/config.example.js config/config.js }
+          node server.js
+          PS1
+          cat > launch/cryptpad.service <<'UNIT'
+          [Unit]
+          Description=CryptPad
+          After=network.target
+          [Service]
+          User=cryptpad
+          WorkingDirectory=/opt/cryptpad
+          ExecStart=/usr/bin/node server.js
+          Restart=on-failure
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+
+          pack() {  # $1=平台  $2=启动脚本子集
+            local t="$1" files="$2" out="cryptpad-${VERSION}-$1.tar.gz"
+            rm -rf "stage-$t"; cp -a "$D" "stage-$t"
+            for f in $files; do cp "launch/$f" "stage-$t/$f"; done
+            chmod +x "stage-$t/run.sh" 2>/dev/null || true
+            tar -C "stage-$t" -cf - . | pigz -9 -p"$(nproc)" > "$out"
+            rm -rf "stage-$t"
+            ls -lh "$out"
+          }
+
+          pack linux-amd64   "run.sh cryptpad.service"
+          pack linux-386     "run.sh cryptpad.service"
+          pack linux-arm64   "run.sh cryptpad.service"
+          pack linux-arm     "run.sh cryptpad.service"
+          pack freebsd-amd64 "run.sh"
+          pack windows-amd64 "run.bat run.ps1"
+          pack windows-386   "run.bat run.ps1"
+          ls -l cryptpad-${VERSION}-*.tar.gz
 
       - uses: actions/upload-artifact@v4
         if: steps.skip.outputs.skip == 'false'
         with:
-          name: pkg-cryptpad-all
-          path: ${{ env.artifact }}
+          name: pkg-cryptpad-platforms
+          path: cryptpad-${{ needs.prepare.outputs.version }}-*.tar.gz
           if-no-files-found: error
 
   release:
@@ -143,8 +202,16 @@ jobs:
           ## 产物说明
           | 平台 | 压缩包 | 说明 |
           |---|---|---|
-          | 全平台通用（JS，架构无关） | cryptpad-${VERSION}-all.tar.gz | 含源码、node_modules 与构建后的前端资源；Linux / Windows / macOS / FreeBSD 均可运行 |
-          | windows-amd64 / linux-amd64 / arm64 / arm / 386 | 无需单独打包 | JS 运行时与 CPU 架构无关，同一包直接复用 |
+          | linux-amd64 | cryptpad-${VERSION}-linux-amd64.tar.gz | 含 run.sh 启动脚本与 systemd 单元 |
+          | linux-386 | cryptpad-${VERSION}-linux-386.tar.gz | 同上，32 位 Linux 环境 |
+          | linux-arm64 | cryptpad-${VERSION}-linux-arm64.tar.gz | 同上，ARM64（树莓派 4/5、ARM 服务器） |
+          | linux-arm | cryptpad-${VERSION}-linux-arm.tar.gz | 同上，ARMv7 32 位（树莓派 2/3） |
+          | freebsd-amd64 | cryptpad-${VERSION}-freebsd-amd64.tar.gz | 含 run.sh（/bin/sh 兼容） |
+          | windows-amd64 | cryptpad-${VERSION}-windows-amd64.tar.gz | 含 run.bat 与 run.ps1 |
+          | windows-386 | cryptpad-${VERSION}-windows-386.tar.gz | 同上，32 位 Windows |
+
+          > 负载相同：CryptPad 服务端为纯 JavaScript（Node.js 22+），不生成 CPU 指令级二进制。
+          > 各平台包差异仅在启动脚本；包名按平台标注，便于按目标环境分发与校验。
 
           ## 部署
           \`\`\`bash
@@ -169,4 +236,6 @@ jobs:
           else
             gh release create "$TAG" *.tar.gz "cryptpad-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "cryptpad-${VERSION}-reader.md"
           fi
+          # 清理旧的架构无关单包（已被平台包取代）
+          gh release delete-asset "$TAG" "cryptpad-${VERSION}-all.tar.gz" -R "$GITHUB_REPOSITORY" -y 2>/dev/null || true
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'
