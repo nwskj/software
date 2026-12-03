@@ -366,8 +366,8 @@ jobs:
             sed -n '1,4p' ver.txt
             grep -qi aria2 ver.txt
             mkdir -p "${{ github.workspace }}/aria2-${{ needs.prepare.outputs.version }}"
-            cp src/aria2c "${{ github.workspace }}/aria2-${{ needs.prepare.outputs.version}/"
-            chmod +x "${{ github.workspace }}/aria2-${{ needs.prepare.outputs.version}/aria2c"
+            cp src/aria2c "${{ github.workspace }}/aria2-${{ needs.prepare.outputs.version }}/"
+            chmod +x "${{ github.workspace }}/aria2-${{ needs.prepare.outputs.version }}/aria2c"
       - name: 打包
         if: steps.skip.outputs.skip == 'false'
         run: |
