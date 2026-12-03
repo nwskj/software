@@ -140,6 +140,7 @@ jobs:
             --without-openssl --without-gnutls --without-libnettle --without-libgmp"
           [ -n "$HOST" ] && ARGS="$ARGS --host=$HOST"
           CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static" ./configure $ARGS
+          if [ -n "$HOST" ]; then sed -i '/^#define HAVE_ZLIB/d' config.h; fi
           make -j"$(nproc)"
           ls -lh src/aria2c
       - name: 校验
@@ -253,6 +254,7 @@ jobs:
             --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
             --without-openssl --without-gnutls --without-libnettle --without-libgmp --without-zlib \
             CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static -static-libgcc -static-libstdc++"
+          sed -i '/^#define HAVE_ZLIB/d' config.h
           make -j"$(nproc)"
           file src/aria2c.exe
       - name: 校验
@@ -305,7 +307,8 @@ jobs:
           prepare: |
             pkg install -y gmake autoconf automake libtool pkgconf gettext-tools git python3 zip
           run: |
-            set -e
+            set -ex
+            echo "TAG=${TAG}"
             git clone --depth 1 --branch "${TAG}" https://github.com/aria2/aria2.git src
             cd src
             python3 - <<'PY'
