@@ -171,10 +171,10 @@ jobs:
           autoreconf -fi
           ARGS="--disable-bittorrent --disable-websocket --without-sqlite3 --without-libxml2 \
             --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
-            --with-openssl="$GITHUB_WORKSPACE/ssl-out" --without-gnutls --without-libnettle --without-libgmp"
+            --with-openssl --without-gnutls --without-libnettle --without-libgmp"
           [ -n "$HOST" ] && ARGS="$ARGS --host=$HOST"
           Z="$GITHUB_WORKSPACE/zlib-out"; S="$GITHUB_WORKSPACE/ssl-out"
-          if [ -n "$HOST" ]; then export CPPFLAGS="-I$Z/include -I$S/include" LDFLAGS="-L$Z/lib -L$S/lib -static"; else export LDFLAGS="-static"; fi
+          export CPPFLAGS="-I$Z/include -I$S/include" LDFLAGS="-L$Z/lib -L$S/lib -static" LIBS="-lssl -lcrypto -ldl"
           CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2" CXXFLAGS="-O2" ./configure $ARGS
           make -j"$(nproc)"
           ls -lh src/aria2c
@@ -318,10 +318,11 @@ jobs:
           ./configure --host="$PREFIX" \
             --disable-bittorrent --disable-websocket --without-sqlite3 --without-libxml2 \
             --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
-            --with-openssl="$GITHUB_WORKSPACE/ssl-out" --without-gnutls --without-libnettle --without-libgmp \
+            --with-openssl --without-gnutls --without-libnettle --without-libgmp \
             CPPFLAGS="-I$GITHUB_WORKSPACE/zlib-out/include -I$GITHUB_WORKSPACE/ssl-out/include" \
             CFLAGS="-O2" CXXFLAGS="-O2" \
-            LDFLAGS="-L$GITHUB_WORKSPACE/zlib-out/lib -L$GITHUB_WORKSPACE/ssl-out/lib -static -static-libgcc -static-libstdc++"
+            LDFLAGS="-L$GITHUB_WORKSPACE/zlib-out/lib -L$GITHUB_WORKSPACE/ssl-out/lib -static -static-libgcc -static-libstdc++" \
+            LIBS="-lssl -lcrypto -lws2_32 -lcrypt32"
           make -j"$(nproc)"
           file src/aria2c.exe
       - name: 校验
