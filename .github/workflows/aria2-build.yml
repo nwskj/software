@@ -39,6 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
       build: ${{ steps.gate.outputs.build }}
     steps:
       - id: gate
@@ -48,13 +49,16 @@ jobs:
         run: |
           set -euo pipefail
           V="${{ github.event.inputs.version }}"
-          V="${V#v}"
+          V="${V#v}"; V="${V#release-}"
           if [ -z "$V" ]; then
+            # aria2 上游 tag 形如 release-1.37.0
             V=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" \
-              | awk -F/ '{print $NF}' | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)
+              | awk -F/ '{print $NF}' | sed -n 's/^release-//p' \
+              | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)
           fi
           [ -n "$V" ] || { echo "无法解析版本"; exit 1; }
           echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=release-$V" >> "$GITHUB_OUTPUT"
           echo "目标版本 $V"
 
   build:
@@ -78,6 +82,7 @@ jobs:
       MYCXX: ${{ matrix.cxx }}
       VERIFY: ${{ matrix.verify }}
       VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - name: 增量复用检查
@@ -98,7 +103,7 @@ jobs:
         if: steps.skip.outputs.skip == 'false'
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$VERSION" "https://github.com/${UPSTREAM}.git" src
+          git clone --depth 1 --branch "${TAG}" "https://github.com/${UPSTREAM}.git" src
           cd src
           python3 - <<'PY'
           import re
@@ -201,6 +206,7 @@ jobs:
       NAME: ${{ matrix.name }}
       PREFIX: ${{ matrix.prefix }}
       VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - name: 增量复用检查
@@ -220,7 +226,7 @@ jobs:
         if: steps.skip.outputs.skip == 'false'
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$VERSION" "https://github.com/aria2/aria2.git" src
+          git clone --depth 1 --branch "${TAG}" "https://github.com/aria2/aria2.git" src
           cd src
           python3 - <<'PY'
           import re
@@ -278,6 +284,7 @@ jobs:
     timeout-minutes: 120
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - name: 增量复用检查
@@ -298,7 +305,7 @@ jobs:
           run: |
             set -e
             VERSION="${{ needs.prepare.outputs.version }}"
-            git clone --depth 1 --branch "$VERSION" https://github.com/aria2/aria2.git src
+            git clone --depth 1 --branch "${TAG}" https://github.com/aria2/aria2.git src
             cd src
             python3 - <<'PY'
             import re
