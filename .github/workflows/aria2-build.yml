@@ -141,6 +141,27 @@ jobs:
           CC="$MYCC" CFLAGS="-O2 -fPIC" ./configure --static --prefix="$GITHUB_WORKSPACE/zlib-out"
           make -j"$(nproc)" >/dev/null && make install >/dev/null
           ls "$GITHUB_WORKSPACE/zlib-out/lib"
+      - name: 目标架构静态 OpenSSL（HTTPS 支持必需）
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz | tar xz
+          cd openssl-3.0.16
+          case "$NAME" in
+            linux-amd64) TGT=linux-x86_64; PRE=""; EXTRA="" ;;
+            linux-386)   TGT=linux-x86;   PRE=""; EXTRA="-m32" ;;
+            linux-arm64) TGT=linux-aarch64; PRE="aarch64-linux-gnu-"; EXTRA="" ;;
+            linux-arm)   TGT=linux-armv4;   PRE="arm-linux-gnueabihf-"; EXTRA="" ;;
+          esac
+          if [ -n "$PRE" ]; then
+            ./Configure "$TGT" --cross-compile-prefix="$PRE" --prefix="$GITHUB_WORKSPACE/ssl-out" --libdir=lib no-shared no-tests no-docs $EXTRA
+          else
+            ./Configure "$TGT" --prefix="$GITHUB_WORKSPACE/ssl-out" --libdir=lib no-shared no-tests no-docs $EXTRA
+          fi
+          make -j"$(nproc)" build_sw >/dev/null
+          make install_sw >/dev/null
+          ls "$GITHUB_WORKSPACE/ssl-out/lib"
       - name: 构建（最小编译 + 静态）
         if: steps.skip.outputs.skip == 'false'
         run: |
@@ -149,10 +170,10 @@ jobs:
           autoreconf -fi
           ARGS="--disable-bittorrent --disable-websocket --without-sqlite3 --without-libxml2 \
             --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
-            --without-openssl --without-gnutls --without-libnettle --without-libgmp"
+            --with-openssl="$GITHUB_WORKSPACE/ssl-out" --without-gnutls --without-libnettle --without-libgmp"
           [ -n "$HOST" ] && ARGS="$ARGS --host=$HOST"
-          Z="$GITHUB_WORKSPACE/zlib-out"
-          if [ -n "$HOST" ]; then export CPPFLAGS="-I$Z/include" LDFLAGS="-L$Z/lib -static"; else export LDFLAGS="-static"; fi
+          Z="$GITHUB_WORKSPACE/zlib-out"; S="$GITHUB_WORKSPACE/ssl-out"
+          if [ -n "$HOST" ]; then export CPPFLAGS="-I$Z/include -I$S/include" LDFLAGS="-L$Z/lib -L$S/lib -static"; else export LDFLAGS="-static"; fi
           CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2" CXXFLAGS="-O2" ./configure $ARGS
           make -j"$(nproc)"
           ls -lh src/aria2c
@@ -270,6 +291,21 @@ jobs:
           CC="${PREFIX}-gcc" CFLAGS="-O2" ./configure --static --prefix="$GITHUB_WORKSPACE/zlib-out"
           make -j"$(nproc)" >/dev/null && make install >/dev/null
           ls "$GITHUB_WORKSPACE/zlib-out/lib"
+      - name: 目标架构静态 OpenSSL（mingw）
+        if: steps.skip.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz | tar xz
+          cd openssl-3.0.16
+          case "$NAME" in
+            windows-amd64) TGT=mingw64 ;;
+            windows-386)   TGT=mingw ;;
+          esac
+          ./Configure "$TGT" --cross-compile-prefix="$PREFIX-" --prefix="$GITHUB_WORKSPACE/ssl-out" --libdir=lib no-shared no-tests no-docs
+          make -j"$(nproc)" build_sw >/dev/null
+          make install_sw >/dev/null
+          ls "$GITHUB_WORKSPACE/ssl-out/lib"
       - name: 构建（mingw 静态）
         if: steps.skip.outputs.skip == 'false'
         run: |
@@ -280,10 +316,10 @@ jobs:
           ./configure --host="$PREFIX" \
             --disable-bittorrent --disable-websocket --without-sqlite3 --without-libxml2 \
             --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
-            --without-openssl --without-gnutls --without-libnettle --without-libgmp \
-            CPPFLAGS="-I$GITHUB_WORKSPACE/zlib-out/include" \
+            --with-openssl="$GITHUB_WORKSPACE/ssl-out" --without-gnutls --without-libnettle --without-libgmp \
+            CPPFLAGS="-I$GITHUB_WORKSPACE/zlib-out/include -I$GITHUB_WORKSPACE/ssl-out/include" \
             CFLAGS="-O2" CXXFLAGS="-O2" \
-            LDFLAGS="-L$GITHUB_WORKSPACE/zlib-out/lib -static -static-libgcc -static-libstdc++"
+            LDFLAGS="-L$GITHUB_WORKSPACE/zlib-out/lib -L$GITHUB_WORKSPACE/ssl-out/lib -static -static-libgcc -static-libstdc++"
           make -j"$(nproc)"
           file src/aria2c.exe
       - name: 校验
@@ -358,7 +394,7 @@ jobs:
             autoreconf -fi
             ./configure --disable-bittorrent --disable-websocket --without-sqlite3 --without-libxml2 \
               --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
-              --without-openssl --without-gnutls --without-libnettle --without-libgmp \
+              --with-openssl --without-gnutls --without-libnettle --without-libgmp \
               CFLAGS="-O2" CXXFLAGS="-O2"
             gmake -j"$(sysctl -n hw.ncpu)"
             # 注意：不能 `--version | head`（head 提前关管道会给 aria2c 发 SIGPIPE，set -e 直接判失败）
