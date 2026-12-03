@@ -385,7 +385,7 @@ jobs:
 
   release:
     needs: [prepare, build, build-windows, build-freebsd]
-    if: needs.prepare.outputs.build == 'true' && (needs.build.result == 'success' || needs.build-windows.result == 'success' || needs.build-freebsd.result == 'success')
+    if: always() && needs.prepare.outputs.build == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
