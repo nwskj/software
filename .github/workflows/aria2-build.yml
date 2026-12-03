@@ -436,7 +436,7 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           find dist -type f -name '*.tar.gz' -exec cp -v {} . \;
           find dist -type f -name '*.zip'    -exec cp -v {} . \;
-          for f in *.tar.gz *.zip; do [ -e "$f" ] && echo "包: $f"; done
+          for f in *.tar.gz *.zip; do [ -e "$f" ] && echo "包: $f"; done || true
           cat > "aria2-${VERSION}-reader.md" <<MD
           # aria2 ${VERSION} 定制构建说明
 
@@ -484,7 +484,7 @@ jobs:
           TAG="aria2-${VERSION}"
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             FILES=""
-            for f in *.tar.gz *.zip; do [ -e "$f" ] && FILES="$FILES $f"; done
+            for f in *.tar.gz *.zip; do [ -e "$f" ] && FILES="$FILES $f"; done || true
             if [ -n "$FILES" ]; then
               gh release upload "$TAG" $FILES "aria2-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
             else
