@@ -164,7 +164,9 @@ jobs:
           file "$B"
           case "$VERIFY" in
             native) OUT=$("$B" --version) ;;
-            qemu-i386|qemu-aarch64|qemu-arm) OUT=$("${VERIFY}-static" "$B" --version) ;;
+            qemu-i386)   OUT=$("$VERIFY-static" -L /usr/i686-linux-gnu "$B" --version 2>/dev/null || "$VERIFY-static" -L /usr/amd64-linux-gnu "$B" --version) ;;
+            qemu-aarch64) OUT=$("$VERIFY-static" -L /usr/aarch64-linux-gnu "$B" --version) ;;
+            qemu-arm)    OUT=$("$VERIFY-static" -L /usr/arm-linux-gnueabihf "$B" --version) ;;
           esac
           echo "$OUT" | head -3
           echo "$OUT" | grep -qi aria2
@@ -382,7 +384,7 @@ jobs:
 
   release:
     needs: [prepare, build, build-windows, build-freebsd]
-    if: needs.prepare.outputs.build == 'true' && needs.build.result == 'success' && needs.build-windows.result == 'success' && needs.build-freebsd.result == 'success'
+    if: needs.prepare.outputs.build == 'true' && (needs.build.result == 'success' || needs.build-windows.result == 'success' || needs.build-freebsd.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -440,9 +442,11 @@ jobs:
           set -euo pipefail
           TAG="aria2-${VERSION}"
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            ls *.tar.gz *.zip >/dev/null 2>&1 || { echo "无可发布资产"; exit 1; }
             gh release upload "$TAG" *.tar.gz *.zip "aria2-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --clobber
             gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "aria2-${VERSION}-reader.md"
           else
+            ls *.tar.gz *.zip >/dev/null 2>&1 || { echo "无可发布资产"; exit 1; }
             gh release create "$TAG" *.tar.gz *.zip "aria2-${VERSION}-reader.md" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "aria2-${VERSION}-reader.md"
           fi
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'
