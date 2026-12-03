@@ -1,15 +1,17 @@
 name: aria2-build
 
-# 独立 workflow：编译 aria2（aria2/aria2），并按需修改源码默认值
-# 定制项（通过 patch 写入源码默认值，运行时无需再传参）：
-#   --max-connection-per-server 128（上限由 16 放宽到 128）
-#   --split 128（默认 5 → 128，上限原本即无限制）
-#   --min-split-size 1K（默认 20M → 1K，下限由 1M 放宽到 1K）
-#   --max-overall-upload-limit 2K（默认 0 → 2K，即上传封顶 2KB/s）
-#   --max-concurrent-downloads 128
-# 形态：最小编译（关 BT/WebSocket/sqlite3/libxml2/expat/c-ares/ssh2/aria2 lib/applet/TLS），静态链接单文件
-# 注意：为把体积压到最小，未编入 TLS（openssl/gnutls），因此 仅支持 http/ftp，不支持 https
-# 平台：linux(amd64/386/arm64/arm)、windows(amd64/386，mingw 静态)、freebsd-amd64
+# aria2（aria2/aria2）定制构建
+# 定制（写入源码默认值，运行时不传参也生效）：
+#   --max-connection-per-server 128（原默认 1，上限 16 → 128）
+#   --split 128（原默认 5）
+#   --min-split-size 1K（原默认 20M，下限 1M → 1024）
+#   --max-overall-upload-limit 2K（原默认 0，即上传封顶 2KB/s）
+#   --max-concurrent-downloads 128（原默认 5）
+# 形态：最小编译 + 静态单文件；关闭 BT/WebSocket/sqlite3/libxml2/expat/c-ares/ssh2/aria2lib/applet/TLS/zlib
+# 注意：为保证"最小体积/最少依赖"未编入 TLS → 仅支持 http/ftp，不支持 https（reader.md 已注明）
+# 另：上游 1.37 的 Platform.cc 在无 TLS 时未加宏保护调用 SocketCore::setClientTLSContext，
+#     造成 --without-openssl 编译必败，本流程补 HAVE_OPENSSL 守卫后即可无 TLS 构建。
+# 平台：linux(amd64/386/arm64/arm)、windows(amd64/386, mingw 静态)、freebsd-amd64
 
 on:
   workflow_dispatch:
@@ -31,7 +33,6 @@ concurrency:
 
 env:
   UPSTREAM: aria2/aria2
-  PROJECT: aria2
   GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
 
 jobs:
@@ -51,7 +52,6 @@ jobs:
           V="${{ github.event.inputs.version }}"
           V="${V#v}"; V="${V#release-}"
           if [ -z "$V" ]; then
-            # aria2 上游 tag 形如 release-1.37.0
             V=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" \
               | awk -F/ '{print $NF}' | sed -n 's/^release-//p' \
               | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)
@@ -59,7 +59,6 @@ jobs:
           [ -n "$V" ] || { echo "无法解析版本"; exit 1; }
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "tag=release-$V" >> "$GITHUB_OUTPUT"
-          echo "目标版本 $V"
 
   build:
     needs: prepare
@@ -71,10 +70,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-amd64, host: "",            cc: gcc, cxx: g++, verify: native }
-          - { name: linux-386,   host: i686-linux-gnu, cc: "gcc -m32", cxx: "g++ -m32", verify: qemu-i386 }
-          - { name: linux-arm64, host: aarch64-linux-gnu, cc: aarch64-linux-gnu-gcc, cxx: aarch64-linux-gnu-g++, verify: qemu-aarch64 }
-          - { name: linux-arm,   host: arm-linux-gnueabihf, cc: arm-linux-gnueabihf-gcc, cxx: arm-linux-gnueabihf-g++, verify: qemu-arm }
+          - { name: linux-amd64, host: "",                 cc: gcc,                      cxx: g++,                      verify: native }
+          - { name: linux-386,   host: i686-linux-gnu,     cc: "gcc -m32",               cxx: "g++ -m32",               verify: qemu-i386 }
+          - { name: linux-arm64, host: aarch64-linux-gnu,  cc: aarch64-linux-gnu-gcc,    cxx: aarch64-linux-gnu-g++,    verify: qemu-aarch64 }
+          - { name: linux-arm,   host: arm-linux-gnueabihf, cc: arm-linux-gnueabihf-gcc, cxx: arm-linux-gnueabihf-g++,  verify: qemu-arm }
     env:
       NAME: ${{ matrix.name }}
       HOST: ${{ matrix.host }}
@@ -90,9 +89,9 @@ jobs:
         run: |
           set +e
           c=$(gh release view "aria2-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' 2>/dev/null | grep -c "^aria2-${VERSION}-${NAME}\\.tar\\.gz$")
+            --jq '.assets[].name' 2>/dev/null | grep -c "^aria2-${VERSION}-${NAME}\.tar\.gz$")
           [ "${c:-0}" -gt 0 ] && echo "skip=true" >> "$GITHUB_OUTPUT" || echo "skip=false" >> "$GITHUB_OUTPUT"
-      - name: 依赖
+      - name: 依赖（按架构分别安装，避免 multilib 与 cross 工具链冲突）
         if: steps.skip.outputs.skip == 'false'
         run: |
           sudo apt-get update -qq
@@ -115,27 +114,21 @@ jobs:
           import re
           p = 'src/OptionHandlerFactory.cc'
           s = open(p).read()
-          # 连接数：默认 128，上限 16 → 128
-          s = re.sub(r'(PREF_MAX_CONNECTION_PER_SERVER,\s*TEXT_MAX_CONNECTION_PER_SERVER,\s*)"1", 1, 16',
-                     r'\1"128", 1, 128', s)
-          # 分片下限：20M/1M → 1K
-          s = re.sub(r'(PREF_MIN_SPLIT_SIZE, TEXT_MIN_SPLIT_SIZE, )"20M", 1_m, 1_g',
-                     r'\1"1K", 1024, 1_g', s)
-          # 分割线程数：5 → 128
-          s = re.sub(r'(new NumberOptionHandler\(PREF_SPLIT, TEXT_SPLIT, )"5"',
-                     r'\1"128"', s)
-          # 全局限速：上传 0 → 2K
-          s = re.sub(r'(PREF_MAX_OVERALL_UPLOAD_LIMIT, TEXT_MAX_OVERALL_UPLOAD_LIMIT, )"0"',
-                     r'\1"2K"', s)
-          # 并发下载数：5 → 128
-          s = re.sub(r'(PREF_MAX_CONCURRENT_DOWNLOADS, TEXT_MAX_CONCURRENT_DOWNLOADS, )"5"',
-                     r'\1"128"', s)
+          s = re.sub(r'(PREF_MAX_CONNECTION_PER_SERVER,\s*TEXT_MAX_CONNECTION_PER_SERVER,\s*)"1", 1, 16', r'\1"128", 1, 128', s)
+          s = re.sub(r'(PREF_MIN_SPLIT_SIZE, TEXT_MIN_SPLIT_SIZE, )"20M", 1_m, 1_g', r'\1"1K", 1024, 1_g', s)
+          s = re.sub(r'(new NumberOptionHandler\(PREF_SPLIT, TEXT_SPLIT, )"5"', r'\1"128"', s)
+          s = re.sub(r'(PREF_MAX_OVERALL_UPLOAD_LIMIT, TEXT_MAX_OVERALL_UPLOAD_LIMIT, )"0"', r'\1"2K"', s)
+          s = re.sub(r'(PREF_MAX_CONCURRENT_DOWNLOADS, TEXT_MAX_CONCURRENT_DOWNLOADS, )"5"', r'\1"128"', s)
           open(p, 'w').write(s)
+          u = open('src/Platform.cc').read()
+          old = "  SocketCore::setClientTLSContext(nullptr);\n  SocketCore::setServerTLSContext(nullptr);"
+          new = "#ifdef HAVE_OPENSSL\n  SocketCore::setClientTLSContext(nullptr);\n  SocketCore::setServerTLSContext(nullptr);\n#endif"
+          u = u.replace(old, new)
+          open('src/Platform.cc', 'w').write(u)
           PY
-          grep -n 'PREF_MAX_CONNECTION_PER_SERVER,\|PREF_MIN_SPLIT_SIZE\|PREF_SPLIT,\|PREF_MAX_OVERALL_UPLOAD_LIMIT,\|PREF_MAX_CONCURRENT_DOWNLOADS,' -A2 src/OptionHandlerFactory.cc | head -40
-          echo "--- 校验 patch 生效 ---"
           grep -q '"128", 1, 128' src/OptionHandlerFactory.cc
           grep -q '"1K", 1024, 1_g' src/OptionHandlerFactory.cc
+          grep -q '#ifdef HAVE_OPENSSL' src/Platform.cc
       - name: 构建（最小编译 + 静态）
         if: steps.skip.outputs.skip == 'false'
         run: |
@@ -147,7 +140,7 @@ jobs:
             --without-openssl --without-gnutls --without-libnettle --without-libgmp"
           [ -n "$HOST" ] && ARGS="$ARGS --host=$HOST"
           CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static" ./configure $ARGS
-          make -j"$(nproc)" V=1
+          make -j"$(nproc)"
           ls -lh src/aria2c
       - name: 校验
         if: steps.skip.outputs.skip == 'false'
@@ -160,18 +153,15 @@ jobs:
             qemu-i386|qemu-aarch64|qemu-arm) OUT=$("${VERIFY}-static" "$B" --version) ;;
           esac
           echo "$OUT" | head -3
-          echo "$OUT" | grep -qi "aria2"
-          "$B" --help >/dev/null 2>&1 || "${VERIFY}-static" "$B" --help >/dev/null 2>&1 || true
+          echo "$OUT" | grep -qi aria2
           echo "校验通过: $NAME"
       - name: 打包
         if: steps.skip.outputs.skip == 'false'
         run: |
           set -euo pipefail
           D="aria2-${VERSION}"; rm -rf "$D"; mkdir -p "$D"
-          cp src/src/aria2c "$D/"
-          chmod +x "$D/aria2c"
+          cp src/src/aria2c "$D/"; chmod +x "$D/aria2c"
           cat > "$D/aria2-pro.conf" <<'CONF'
-          # 去限制 + 高并发配置（与二进制内默认值一致，可继续覆盖）
           max-connection-per-server=128
           split=128
           min-split-size=1K
@@ -220,19 +210,19 @@ jobs:
         run: |
           set +e
           c=$(gh release view "aria2-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' 2>/dev/null | grep -c "^aria2-${VERSION}-${NAME}\\.zip$")
+            --jq '.assets[].name' 2>/dev/null | grep -c "^aria2-${VERSION}-${NAME}\.zip$")
           [ "${c:-0}" -gt 0 ] && echo "skip=true" >> "$GITHUB_OUTPUT" || echo "skip=false" >> "$GITHUB_OUTPUT"
       - name: 依赖
         if: steps.skip.outputs.skip == 'false'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential autoconf automake libtool pkg-config autopoint \
-            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 gcc-mingw-w64-i686 g++-mingw-w64-i686 zip >/dev/null
+          sudo apt-get install -y -qq build-essential autoconf automake libtool pkg-config autopoint zip \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 gcc-mingw-w64-i686 g++-mingw-w64-i686 >/dev/null
       - name: 拉源码 + 定制 patch
         if: steps.skip.outputs.skip == 'false'
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "${TAG}" "https://github.com/aria2/aria2.git" src
+          git clone --depth 1 --branch "${TAG}" "https://github.com/${UPSTREAM}.git" src
           cd src
           python3 - <<'PY'
           import re
@@ -244,8 +234,13 @@ jobs:
           s = re.sub(r'(PREF_MAX_OVERALL_UPLOAD_LIMIT, TEXT_MAX_OVERALL_UPLOAD_LIMIT, )"0"', r'\1"2K"', s)
           s = re.sub(r'(PREF_MAX_CONCURRENT_DOWNLOADS, TEXT_MAX_CONCURRENT_DOWNLOADS, )"5"', r'\1"128"', s)
           open(p, 'w').write(s)
+          u = open('src/Platform.cc').read()
+          old = "  SocketCore::setClientTLSContext(nullptr);\n  SocketCore::setServerTLSContext(nullptr);"
+          new = "#ifdef HAVE_OPENSSL\n  SocketCore::setClientTLSContext(nullptr);\n  SocketCore::setServerTLSContext(nullptr);\n#endif"
+          open('src/Platform.cc', 'w').write(u.replace(old, new))
           PY
           grep -q '"128", 1, 128' src/OptionHandlerFactory.cc
+          grep -q '#ifdef HAVE_OPENSSL' src/Platform.cc
       - name: 构建（mingw 静态）
         if: steps.skip.outputs.skip == 'false'
         run: |
@@ -256,7 +251,7 @@ jobs:
           ./configure --host="$PREFIX" \
             --disable-bittorrent --disable-websocket --without-sqlite3 --without-libxml2 \
             --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
-            --without-openssl --without-gnutls --without-libnettle --without-libgmp \
+            --without-openssl --without-gnutls --without-libnettle --without-libgmp --without-zlib \
             CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static -static-libgcc -static-libstdc++"
           make -j"$(nproc)"
           file src/aria2c.exe
@@ -264,7 +259,8 @@ jobs:
         if: steps.skip.outputs.skip == 'false'
         run: |
           set -euo pipefail
-          file src/src/aria2c.exe | tee /dev/stderr | grep -qi "PE32"
+          file src/src/aria2c.exe | grep -qi "PE32"
+          echo "校验通过: $NAME"
       - name: 打包
         if: steps.skip.outputs.skip == 'false'
         run: |
@@ -273,8 +269,8 @@ jobs:
           cp src/src/aria2c.exe "$D/"
           printf 'max-connection-per-server=128\r\nsplit=128\r\nmin-split-size=1K\r\nmax-overall-upload-limit=2K\r\nmax-concurrent-downloads=128\r\nmax-overall-download-limit=0\r\nlowest-speed-limit=0\r\ncontinue=true\r\n' > "$D/aria2-pro.conf"
           printf '@echo off\r\n"%%~dp0aria2c.exe" --conf-path "%%~dp0aria2-pro.conf" %%*\r\n' > "$D/run.bat"
-          cd "$D" && zip -9 -r "../aria2-${VERSION}-${NAME}.zip" . >/dev/null
-          cd .. && ls -lh "aria2-${VERSION}-${NAME}.zip"
+          ( cd "$D" && zip -9 -r "../aria2-${VERSION}-${NAME}.zip" . >/dev/null )
+          ls -lh "aria2-${VERSION}-${NAME}.zip"
       - uses: actions/upload-artifact@v4
         if: steps.skip.outputs.skip == 'false'
         with:
@@ -298,7 +294,7 @@ jobs:
         run: |
           set +e
           c=$(gh release view "aria2-${VERSION}" -R "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' 2>/dev/null | grep -c "^aria2-${VERSION}-freebsd-amd64\\.tar\\.gz$")
+            --jq '.assets[].name' 2>/dev/null | grep -c "^aria2-${VERSION}-freebsd-amd64\.tar\.gz$")
           [ "${c:-0}" -gt 0 ] && echo "skip=true" >> "$GITHUB_OUTPUT" || echo "skip=false" >> "$GITHUB_OUTPUT"
       - name: FreeBSD 14.3 内编译
         if: steps.skip.outputs.skip == 'false'
@@ -310,21 +306,24 @@ jobs:
             pkg install -y gmake autoconf automake libtool pkgconf gettext-tools git python3 zip
           run: |
             set -e
-            VERSION="${{ needs.prepare.outputs.version }}"
             git clone --depth 1 --branch "${TAG}" https://github.com/aria2/aria2.git src
             cd src
             python3 - <<'PY'
             import re
             p = 'src/OptionHandlerFactory.cc'
-            t = open(p).read()
-            t = re.sub(r'(PREF_MAX_CONNECTION_PER_SERVER,\s*TEXT_MAX_CONNECTION_PER_SERVER,\s*)"1", 1, 16', r'\1"128", 1, 128', t)
-            t = re.sub(r'(PREF_MIN_SPLIT_SIZE, TEXT_MIN_SPLIT_SIZE, )"20M", 1_m, 1_g', r'\1"1K", 1024, 1_g', t)
-            t = re.sub(r'(new NumberOptionHandler\(PREF_SPLIT, TEXT_SPLIT, )"5"', r'\1"128"', t)
-            t = re.sub(r'(PREF_MAX_OVERALL_UPLOAD_LIMIT, TEXT_MAX_OVERALL_UPLOAD_LIMIT, )"0"', r'\1"2K"', t)
-            t = re.sub(r'(PREF_MAX_CONCURRENT_DOWNLOADS, TEXT_MAX_CONCURRENT_DOWNLOADS, )"5"', r'\1"128"', t)
-            open(p, 'w').write(t)
+            s = open(p).read()
+            s = re.sub(r'(PREF_MAX_CONNECTION_PER_SERVER,\s*TEXT_MAX_CONNECTION_PER_SERVER,\s*)"1", 1, 16', r'\1"128", 1, 128', s)
+            s = re.sub(r'(PREF_MIN_SPLIT_SIZE, TEXT_MIN_SPLIT_SIZE, )"20M", 1_m, 1_g', r'\1"1K", 1024, 1_g', s)
+            s = re.sub(r'(new NumberOptionHandler\(PREF_SPLIT, TEXT_SPLIT, )"5"', r'\1"128"', s)
+            s = re.sub(r'(PREF_MAX_OVERALL_UPLOAD_LIMIT, TEXT_MAX_OVERALL_UPLOAD_LIMIT, )"0"', r'\1"2K"', s)
+            s = re.sub(r'(PREF_MAX_CONCURRENT_DOWNLOADS, TEXT_MAX_CONCURRENT_DOWNLOADS, )"5"', r'\1"128"', s)
+            open(p, 'w').write(s)
+            u = open('src/Platform.cc').read()
+            old = "  SocketCore::setClientTLSContext(nullptr);\n  SocketCore::setServerTLSContext(nullptr);"
+            new = "#ifdef HAVE_OPENSSL\n  SocketCore::setClientTLSContext(nullptr);\n  SocketCore::setServerTLSContext(nullptr);\n#endif"
+            open('src/Platform.cc', 'w').write(u.replace(old, new))
             PY
-            grep -n '"128", 1, 128' src/OptionHandlerFactory.cc
+            grep -q '"128", 1, 128' src/OptionHandlerFactory.cc
             autoreconf -fi
             ./configure --disable-bittorrent --disable-websocket --without-sqlite3 --without-libxml2 \
               --without-libexpat --without-libcares --without-libssh2 --without-libaria2 --without-applet \
@@ -366,50 +365,47 @@ jobs:
           set -euo pipefail
           VERSION="${{ needs.prepare.outputs.version }}"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          FILES=""
-          while IFS= read -r -d '' f; do cp "$f" .; FILES="$FILES $(basename "$f")"; done < <(find dist -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print0)
-          echo "资产: $FILES"
+          while IFS= read -r -d '' f; do cp "$f" .; done < <(find dist -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print0)
           cat > "aria2-${VERSION}-reader.md" <<MD
           # aria2 ${VERSION} 定制构建说明
 
-          单文件静态二进制 + 定制配置文件，解压即用。**默认值已写进二进制**，不传参也生效。
+          单文件静态二进制 + 定制配置，解压即用。**默认值已写进二进制**，不传参也生效。
 
           ## 定制项
           | 参数 | 上游默认 | 本构建 |
           |---|---|---|
           | \`--max-connection-per-server\` | 1（上限 16） | **128**（上限放宽到 128） |
-          | \`--split\` | 5（上限已无限） | **128** |
-          | \`--min-split-size\`（分片大小） | 20M（下限 1M） | **1K**（下限放宽到 1K） |
+          | \`--split\` | 5 | **128** |
+          | \`--min-split-size\`（分片） | 20M（下限 1M） | **1K**（下限放宽到 1024） |
           | \`--max-overall-upload-limit\` | 0（不限） | **2K**（上传封顶 2KB/s） |
           | \`--max-concurrent-downloads\` | 5 | **128** |
           | \`--max-overall-download-limit\` | 0 | 0（不限） |
 
           ## 平台产物
-          | 平台 | 文件 | 说明 |
-          |---|---|---|
-          | linux-amd64 | aria2-${VERSION}-linux-amd64.tar.gz | glibc 静态链接 |
-          | linux-386 | aria2-${VERSION}-linux-386.tar.gz | 32 位 |
-          | linux-arm64 | aria2-${VERSION}-linux-arm64.tar.gz | ARM64 |
-          | linux-arm | aria2-${VERSION}-linux-arm.tar.gz | ARMv7 |
-          | windows-amd64 | aria2-${VERSION}-windows-amd64.zip | mingw 静态，附 run.bat |
-          | windows-386 | aria2-${VERSION}-windows-386.zip | 32 位 |
-          | freebsd-amd64 | aria2-${VERSION}-freebsd-amd64.tar.gz | FreeBSD 14.x |
+          | 平台 | 文件 |
+          |---|---|
+          | linux-amd64 | aria2-${VERSION}-linux-amd64.tar.gz |
+          | linux-386 | aria2-${VERSION}-linux-386.tar.gz |
+          | linux-arm64 | aria2-${VERSION}-linux-arm64.tar.gz |
+          | linux-arm | aria2-${VERSION}-linux-arm.tar.gz |
+          | windows-amd64 | aria2-${VERSION}-windows-amd64.zip |
+          | windows-386 | aria2-${VERSION}-windows-386.zip |
+          | freebsd-amd64 | aria2-${VERSION}-freebsd-amd64.tar.gz |
 
           ## 注意（必读）
-          - **本构建未编入 TLS**（\`--without-openssl --without-gnutls\`），因此 **不支持 https**，只能 http/ftp。这是"最小体积/最少依赖"的直接代价。
-          - 同时关闭 BT、WebSocket、sqlite3、libxml2、expat、c-ares、ssh2、aria2 lib、applet。
-          - 上传限速 2KB/s 是**全局限速**：做种/上传会非常慢，仅适合纯下载场景。
-          - \`--split\` 128 与 \`min-split-size\` 1K 组合会产生大量分片请求，服务端易触发限流/429，必要时用 \`--min-split-size=1M\` 覆盖。
+          - **未编入 TLS**（\`--without-openssl --without-gnutls\`），**不支持 https**，只能 http/ftp；这是"最小体积/最少依赖"的代价。
+          - 上游 1.37 的 \`Platform.cc\` 在无 TLS 时直接调用 \`SocketCore::setClientTLSContext\`，本流程补了 \`#ifdef HAVE_OPENSSL\` 守卫才能编译通过。
+          - 关闭：BT、WebSocket、sqlite3、libxml2、expat、c-ares、ssh2、aria2 lib、applet、zlib(Windows)。
+          - 上传 2KB/s 是**全局限速**，做种会极慢，仅适合纯下载。
+          - \`split=128\` + \`min-split-size=1K\` 会产生大量分片请求，服务端易 429，必要时用 \`--min-split-size=1M\` 覆盖。
 
           ## 用法
           \`\`\`bash
           tar -xzf aria2-${VERSION}-linux-amd64.tar.gz
           ./aria2-${VERSION}/run.sh -d /downloads "http://example.com/file.iso"
-          # 或直接
-          ./aria2-${VERSION}/aria2c --conf-path aria2-pro.conf URL
           \`\`\`
 
-          Windows：解压后运行 \`run.bat URL\`。
+          Windows：解压后 \`run.bat URL\`。
           MD
       - name: 发布
         run: |
