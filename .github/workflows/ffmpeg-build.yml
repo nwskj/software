@@ -5,7 +5,8 @@ name: ffmpeg-build
 # 源码：上游 FFmpeg/FFmpeg 最新稳定 tag（n9.x 等）；产物发布到本仓库 nwskj/software
 #
 # 硬限制说明（R5 允许跳过，不做无效重试）：
-#   1) windows-arm64：GitHub runner 与 Ubuntu 源均无 aarch64-w64-mingw32 交叉工具链，官方也无预编译交叉编译器 → 跳过
+#   1) windows-arm64：apt 无 aarch64-w64-mingw32 工具链，改用 llvm-mingw（clang 交叉编译器预编译包）
+#      注意产物只能做 PE 头校验（runner 无法执行 arm64 Windows 程序）
 #   2) freebsd-386 / freebsd-arm64 / freebsd-arm：无 FreeBSD 交叉工具链，只能起 FreeBSD VM 编译；
 #      每个架构单独起 VM 成本极高（单次 30min+），仅保留保底优先的 freebsd-amd64 走 vmactions VM
 
@@ -87,6 +88,8 @@ jobs:
           - { name: linux-arm,   pkg: tar, verify: qemu-arm,    arch: arm,     deps: "gcc-arm-linux-gnueabihf" }
           - { name: windows-amd64, pkg: zip, verify: wine,      arch: x86_64,  deps: "mingw-w64" }
           - { name: windows-386,   pkg: zip, verify: header,    arch: x86,     deps: "mingw-w64" }
+          # windows-arm64：apt 无 aarch64 mingw，改用 llvm-mingw（clang 交叉），产物做 PE 头校验
+          - { name: windows-arm64, pkg: zip, verify: header,    arch: aarch64, deps: "" }
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       NAME: ${{ matrix.name }}
@@ -115,6 +118,18 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential nasm xz-utils ${{ matrix.deps }} >/dev/null
 
+      - name: 安装 llvm-mingw（仅 windows-arm64）
+        if: steps.skip.outputs.skip == 'false' && matrix.name == 'windows-arm64'
+        run: |
+          set -euo pipefail
+          URL=$(curl -s https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest \
+            | python3 -c "import sys,json;d=json.load(sys.stdin);print([a['browser_download_url'] for a in d['assets'] if 'ucrt-ubuntu' in a['name']][0])")
+          echo "下载 $URL"
+          curl -sL "$URL" | tar xJ
+          DIR=$(ls -d llvm-mingw-* | head -1)
+          echo "$PWD/$DIR/bin" >> "$GITHUB_PATH"
+          "$PWD/$DIR/bin/aarch64-w64-mingw32-clang" --version | head -2
+
       - name: 读取源码
         if: steps.skip.outputs.skip == 'false'
         run: |
@@ -140,6 +155,8 @@ jobs:
               CFG="--enable-cross-compile --target-os=mingw32 --arch=x86_64 --cross-prefix=x86_64-w64-mingw32-" ;;
             windows-386)
               CFG="--enable-cross-compile --target-os=mingw32 --arch=x86 --cpu=i686 --cross-prefix=i686-w64-mingw32-" ;;
+            windows-arm64)
+              CFG="--enable-cross-compile --target-os=mingw32 --arch=aarch64 --cross-prefix=aarch64-w64-mingw32- --cc=aarch64-w64-mingw32-clang --cxx=aarch64-w64-mingw32-clang++ --disable-asm" ;;
           esac
           ./configure $CFG \
             --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
@@ -300,8 +317,8 @@ jobs:
           | windows-amd64 | ffmpeg-__V__-windows-amd64.zip | 64 位 Windows | wine 运行 |
           | windows-386 | ffmpeg-__V__-windows-386.zip | 32 位 Windows | PE 头校验（runner 无 32 位 wine） |
           | freebsd-amd64 | ffmpeg-__V__-freebsd-amd64.tar.gz | FreeBSD 14.x 64 位 | FreeBSD 原生运行 |
-          | windows-arm64 | 暂不提供 | Windows on ARM | 硬限制：无 aarch64 mingw 交叉工具链 |
-          | freebsd-386 / arm64 / arm | 暂不提供 | FreeBSD 其他架构 | 硬限制：无 FreeBSD 交叉工具链 |
+          | windows-arm64 | ffmpeg-__V__-windows-arm64.zip | Windows on ARM（骁龙本） | clang(llvm-mingw) 交叉，PE 头校验 |
+          | freebsd-386 / arm64 / arm | 暂不提供 | FreeBSD 其他架构 | 硬限制：vmactions 仅提供 x86_64 镜像 |
 
           ## 下载与部署
           ```bash
