@@ -412,6 +412,33 @@ jobs:
           head -25 "$APP/buildozer.spec"
           ls "$APP"
 
+      - name: 预置并修补 python-for-android（hostpython 固定 3.12.8）
+        run: |
+          set -euo pipefail
+          APP="$HOME/apk"
+          P4A="$APP/.buildozer/android/platform/python-for-android"
+          mkdir -p "$(dirname "$P4A")"
+          if [ ! -d "$P4A/.git" ]; then
+            git clone --depth 1 https://github.com/kivy/python-for-android.git "$P4A"
+          fi
+          python3 - "$P4A" <<'PY'
+          import re, sys, pathlib
+          root = pathlib.Path(sys.argv[1])
+          targets = [
+              ("pythonforandroid/recipes/python3/__init__.py", r"version = ['\"]3\.\d+\.\d+['\"]", "version = '3.12.8'"),
+              ("pythonforandroid/recipes/hostpython3/__init__.py", r"version = ['\"]3\.\d+\.\d+['\"]", 'version = "3.12.8"'),
+          ]
+          for rel, pat, rep in targets:
+              f = root / rel
+              if not f.exists():
+                  print("skip(no file):", rel); continue
+              t = f.read_text(encoding="utf-8")
+              t2, n = re.subn(pat, rep, t, count=1)
+              f.write_text(t2, encoding="utf-8")
+              print(("patched " if n else "no-match ") + rel)
+          PY
+          grep -n "version" "$P4A/pythonforandroid/recipes/hostpython3/__init__.py" | head -3
+
       - name: buildozer 构建 debug APK
         run: |
           set -o pipefail
