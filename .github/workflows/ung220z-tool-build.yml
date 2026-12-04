@@ -1,0 +1,554 @@
+name: ung220z-tool-build
+
+# =====================================================================
+# ung220z-tool —— Python CLI 工具（光猫凭据自查）
+# 产物：Windows / Linux / FreeBSD 各架构独立压缩包 + Android APK + reader.md
+#
+# Python 项目无法像 C/Go 那样一次交叉编译出全平台，因此分三条路线：
+#   A. PyInstaller 原生构建：windows-amd64 / windows-386 / linux-amd64；
+#   B. QEMU 模拟构建：linux-arm64（失败自动降级为便携源码包，保证 Release 完整）；
+#   C. 便携源码包：linux-arm / linux-386 / freebsd-*（GA 无对应 runner，
+#      PyInstaller 也不支持 FreeBSD，只能交付需要 python3 的脚本包）；
+#   D. buildozer(python-for-android)：Android APK（arm64-v8a + armeabi-v7a 通用包）。
+# =====================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（留空则自动取 git tag / 日期）'
+        required: false
+        default: ''
+  schedule:
+    # GitHub Actions 的 cron 无法表达「每 25 天」，这里用每月 1 日（≈30 天）近似。
+    - cron: '0 3 1 * *'
+  push:
+    branches: [main]
+    paths-ignore:
+      - '.github/workflows/**'
+      - '**.md'
+      - '.gitignore'
+      - 'LICENSE'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PROJ: ung220z-tool
+  PYVER: '3.12'
+
+jobs:
+  # -------------------------------------------------------------- 版本号
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      apk_version: ${{ steps.v.outputs.apk_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hut-hzf/ung220z-tool
+          fetch-depth: 0
+      - id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.version }}" ]; then
+            V="${{ inputs.version }}"
+          elif TAG=$(git describe --tags --abbrev=0 2>/dev/null); then
+            V="$TAG"
+          else
+            V="0.0.$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)"
+          fi
+          V="${V#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "apk_version=1.0.$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          echo "版本：$V"
+
+  # ------------------------------------------------ Windows amd64 / 386
+  build-windows:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            pyarch: x64
+          - arch: "386"
+            pyarch: x86
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hut-hzf/ung220z-tool
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYVER }}
+          architecture: ${{ matrix.pyarch }}
+          cache: pip
+          cache-dependency-path: .github/workflows/ung220z-tool-build.yml
+
+      - name: 安装 PyInstaller 与依赖
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller cryptography
+          python -c "import struct,sys;print('PREFIX',sys.prefix,'BITS',struct.calcsize('P')*8)"
+
+      - name: 打包单文件 exe
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm --onefile --name ung220z `
+            --collect-submodules ontkit --hidden-import ontkit `
+            --hidden-import ung953h1 --hidden-import cryptography `
+            --hidden-import cryptography.hazmat.primitives.ciphers `
+            ung220z.py
+          if (!(Test-Path dist\ung220z.exe)) { throw "exe 未生成" }
+
+      - name: 运行校验
+        shell: pwsh
+        run: |
+          $out = & .\dist\ung220z.exe --help 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "exe --help 退出码 $LASTEXITCODE" }
+          if ($out -notmatch 'usage') { throw "输出中没有 usage，疑似运行异常" }
+          Write-Host ("size: " + (Get-Item dist\ung220z.exe).Length)
+
+      - name: 最高压缩打包
+        shell: pwsh
+        run: |
+          $V = "${{ needs.version.outputs.version }}"
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          Copy-Item dist\ung220z.exe pkg\ung220z.exe
+          $note = "ung220z-tool $V (windows-${{ matrix.arch }})`n解压后得到 ung220z.exe，双击或 cmd 中运行。无需安装 Python。"
+          Set-Content pkg\安装说明.txt -Encoding UTF8 -Value $note
+          $zip = "pkg\{0}-{1}-windows-{2}.zip" -f "${{ env.PROJ }}", $V, "${{ matrix.arch }}"
+          7z a -tzip -mx=9 $zip pkg\ung220z.exe pkg\安装说明.txt | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z 打包失败" }
+          Get-ChildItem pkg | Format-Table Name,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows-${{ matrix.arch }}
+          path: pkg/${{ env.PROJ }}-${{ needs.version.outputs.version }}-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+      # Win11 on ARM 自带 x64 模拟层，arm64 包复用同一个 exe
+      - name: 生成 windows-arm64 包
+        if: matrix.arch == 'amd64'
+        shell: pwsh
+        run: |
+          $V = "${{ needs.version.outputs.version }}"
+          Copy-Item pkg\ung220z.exe pkg\ung220z-arm64.exe
+          $note = "ung220z-tool $V (windows-arm64)`n本包与 windows-amd64 相同，为 x64 单文件 exe。`nWindows 11 on ARM 通过系统 x64 模拟直接运行，无需 Python。"
+          Set-Content pkg\ARM64说明.txt -Encoding UTF8 -Value $note
+          $zip = "pkg\{0}-{1}-windows-arm64.zip" -f "${{ env.PROJ }}", $V
+          7z a -tzip -mx=9 $zip pkg\ung220z-arm64.exe pkg\ARM64说明.txt | Out-Null
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'amd64'
+        with:
+          name: pkg-windows-arm64
+          path: pkg/${{ env.PROJ }}-${{ needs.version.outputs.version }}-windows-arm64.zip
+          if-no-files-found: error
+
+  # ------------------------------------------------------ Linux amd64 原生
+  build-linux-amd64:
+    needs: version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hut-hzf/ung220z-tool
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYVER }}
+          cache: pip
+          cache-dependency-path: .github/workflows/ung220z-tool-build.yml
+
+      - name: 安装 PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller cryptography
+
+      - name: 打包单文件
+        run: |
+          pyinstaller --clean --noconfirm --onefile --name ung220z \
+            --collect-submodules ontkit --hidden-import ontkit \
+            --hidden-import ung953h1 --hidden-import cryptography \
+            --hidden-import cryptography.hazmat.primitives.ciphers \
+            ung220z.py
+          test -x dist/ung220z
+
+      - name: 运行校验
+        run: |
+          ./dist/ung220z --help | head -5
+          file dist/ung220z
+          ldd dist/ung220z | head -5 || true
+
+      - name: 最高压缩打包
+        run: |
+          V="${{ needs.version.outputs.version }}"
+          mkdir -p pkg && cp dist/ung220z pkg/ung220z && chmod +x pkg/ung220z
+          printf 'ung220z-tool %s (linux-amd64)\n解压后 chmod +x ung220z 再运行，自带 Python 运行时。\n' "$V" > pkg/安装说明.txt
+          tar -C pkg -cf - ung220z 安装说明.txt | gzip -9 > "pkg/${PROJ}-$V-linux-amd64.tar.gz"
+          ls -lh pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux-amd64
+          path: pkg/${{ env.PROJ }}-${{ needs.version.outputs.version }}-linux-amd64.tar.gz
+          if-no-files-found: error
+
+  # ----------------------------- Linux arm64（QEMU + PyInstaller，失败降级）
+  build-linux-arm64:
+    needs: version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hut-hzf/ung220z-tool
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: QEMU 容器内构建 arm64 单文件
+        id: build
+        continue-on-error: true
+        run: |
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD":/src -w /src \
+            arm64v8/python:3.12-bookworm \
+            bash -lc '
+              set -e
+              pip install -q --upgrade pip
+              pip install -q pyinstaller cryptography || {
+                echo "wheel 缺失，改为源码编译 bootloader"
+                apt-get update -qq && apt-get install -y -qq gcc zlib1g-dev make
+                pip install -q --no-binary :all: pyinstaller cryptography
+              }
+              pyinstaller --clean --noconfirm --onefile --name ung220z \
+                --collect-submodules ontkit --hidden-import ontkit \
+                --hidden-import ung953h1 --hidden-import cryptography \
+                --hidden-import cryptography.hazmat.primitives.ciphers \
+                ung220z.py
+              ./dist/ung220z --help | head -3
+              chmod +x dist/ung220z
+            '
+          sudo chown -R "$(id -u):$(id -g)" dist build 2>/dev/null || true
+          file dist/ung220z
+
+      - name: 打包（构建成功）
+        if: steps.build.outcome == 'success'
+        run: |
+          V="${{ needs.version.outputs.version }}"
+          mkdir -p pkg && cp dist/ung220z pkg/ung220z && chmod +x pkg/ung220z
+          printf 'ung220z-tool %s (linux-arm64)\n解压后 chmod +x ung220z 再运行。\n' "$V" > pkg/安装说明.txt
+          tar -C pkg -cf - ung220z 安装说明.txt | gzip -9 > "pkg/${PROJ}-$V-linux-arm64.tar.gz"
+
+      - name: 兜底（QEMU 失败则出便携源码包）
+        if: steps.build.outcome != 'success'
+        run: |
+          echo "::warning::arm64 PyInstaller 构建失败，降级为便携源码包"
+          V="${{ needs.version.outputs.version }}"
+          mkdir -p pkg/tree
+          cp -r ung220z.py ung953h1.py ontkit models dist/linux/run.sh pkg/tree/
+          printf 'ung220z-tool %s (linux-arm64, 便携源码包)\n需要 python3 与 pip：\n  python3 -m pip install cryptography\n  python3 ung220z.py --help\n' "$V" > pkg/tree/安装说明.txt
+          tar -C pkg/tree -cf - . | gzip -9 > "pkg/${PROJ}-$V-linux-arm64.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux-arm64
+          path: pkg/${{ env.PROJ }}-${{ needs.version.outputs.version }}-linux-arm64.tar.gz
+          if-no-files-found: error
+
+  # ------------- 便携源码包：linux-arm / linux-386 / freebsd 全架构
+  build-portable:
+    needs: version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - linux-arm
+          - linux-386
+          - freebsd-amd64
+          - freebsd-386
+          - freebsd-arm64
+          - freebsd-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hut-hzf/ung220z-tool
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYVER }}
+
+      - name: 语法与入口校验
+        run: |
+          python -m py_compile ung220z.py ung953h1.py ontkit/*.py models/*.py
+          python ung220z.py --help | head -5
+
+      - name: 生成便携包
+        run: |
+          set -euo pipefail
+          V="${{ needs.version.outputs.version }}"
+          T="${{ matrix.target }}"
+          rm -rf tree out && mkdir -p tree out
+          cp -r ung220z.py ung953h1.py ontkit models dist README.md LICENSE tree/
+          rm -rf tree/__pycache__ tree/ontkit/__pycache__ tree/models/__pycache__
+          cat > tree/安装说明.txt <<EOF
+          ung220z-tool $V ($T)
+
+          这是 Python 源码便携包（不是单文件二进制）。原因：本平台没有可用的
+          GitHub runner，PyInstaller 也无法为它交叉编译。
+
+          1) 目标机准备 python3（3.8+）
+          2) 可选：python3 -m pip install cryptography   # 仅 HSAN 引擎需要
+          3) 运行：python3 ung220z.py --help
+             Linux 也可直接：bash dist/linux/run.sh
+
+          仅可用于你自己的设备。
+          EOF
+          tar -C tree -cf - . | gzip -9 > "out/${PROJ}-$V-${T}.tar.gz"
+          ls -lh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.target }}
+          path: out/${{ env.PROJ }}-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------- Android APK（buildozer）
+  build-apk:
+    needs: version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hut-hzf/ung220z-tool
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYVER }}
+
+      - name: 系统依赖
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git zip unzip autoconf automake libtool pkg-config cmake \
+            libffi-dev libssl-dev zlib1g-dev libltdl-dev \
+            libncurses5-dev libncursesw5-dev libtinfo5 ccache
+
+      - name: 安装 buildozer
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install "buildozer==1.5.0" "cython==0.29.36"
+
+      - name: 准备工程 + 生成 buildozer.spec
+        run: |
+          set -euo pipefail
+          APP="$HOME/apk"
+          rm -rf "$APP" && mkdir -p "$APP"
+          cp ung220z.py ung953h1.py "$APP/"
+          cp -r ontkit models "$APP/"
+          cp dist/android/main.py "$APP/main.py"
+          cat > "$APP/buildozer.spec" <<EOF
+          [app]
+          title = ung220z-tool
+          package.name = ung220z
+          package.domain = org.ung220z
+          source.dir = .
+          source.include_exts = py,txt,json
+          source.exclude_dirs = tests,dist,__pycache__,apk
+          version = ${{ needs.version.outputs.apk_version }}
+          requirements = python3,kivy,openssl
+          orientation = portrait
+          fullscreen = 0
+          android.permissions = INTERNET
+          android.api = 33
+          android.minapi = 24
+          android.ndk = 25b
+          android.ndk_api = 24
+          android.archs = arm64-v8a, armeabi-v7a
+          android.accept_sdk_license = True
+          android.allow_backup = True
+          p4a.branch = master
+          EOF
+          sed -i 's/^          //' "$APP/buildozer.spec"
+          head -25 "$APP/buildozer.spec"
+          ls "$APP"
+
+      - name: buildozer 构建 debug APK
+        run: |
+          set -x
+          cd "$HOME/apk"
+          buildozer -v android debug 2>&1 | tail -100
+          ls -l bin/ || true
+
+      - name: 校验并重命名 APK
+        run: |
+          set -euo pipefail
+          V="${{ needs.version.outputs.version }}"
+          APK=$(ls "$HOME"/apk/bin/*.apk 2>/dev/null | head -1)
+          if [ -z "$APK" ]; then echo "APK 未生成"; ls -R "$HOME/apk/bin" 2>/dev/null || true; exit 1; fi
+          mkdir -p pkg
+          cp "$APK" "pkg/${PROJ}-$V-android-arm64.apk"
+          unzip -l "pkg/${PROJ}-$V-android-arm64.apk" | grep -E "AndroidManifest|classes.dex|lib/arm64" | head -3
+          ls -lh pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-android
+          path: pkg/${{ env.PROJ }}-${{ needs.version.outputs.version }}-android-arm64.apk
+          if-no-files-found: error
+
+  # -------------------------------------------------------- 发布 Release
+  release:
+    needs: [version, build-windows, build-linux-amd64, build-linux-arm64, build-portable, build-apk]
+    if: always() && needs.version.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 收集全部产物
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: pkg-*
+          path: release
+          merge-multiple: true
+
+      - name: 生成 reader.md
+        env:
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -lh release || true
+          python3 - <<'PY'
+          import os, textwrap
+          v = os.environ["V"]; p = os.environ["PROJ"]
+          body = textwrap.dedent(f"""# {p} {v}
+
+          `ung220z` 光猫（ONT）凭据自查工具箱，附 `ontkit` 多厂商适配包（中兴 / 烽火 / 华为 / 九联）。
+          仅可用于**你自己的设备**；对他人设备使用属违法行为。
+
+          ## 各平台产物对照
+
+          | 平台 | 架构 | 下载包 | 形态 |
+          |---|---|---|---|
+          | Windows | amd64 | `{p}-{v}-windows-amd64.zip` | PyInstaller 单文件 exe，免装 Python |
+          | Windows | 386 | `{p}-{v}-windows-386.zip` | 32 位 exe，32 位系统 / 老机器 |
+          | Windows | arm64 | `{p}-{v}-windows-arm64.zip` | 与 amd64 同一 exe，Win11 ARM 走 x64 模拟 |
+          | Linux | amd64 | `{p}-{v}-linux-amd64.tar.gz` | PyInstaller 单文件，免装 Python |
+          | Linux | arm64 | `{p}-{v}-linux-arm64.tar.gz` | 单文件（QEMU 交叉）；若标“便携源码包”则需 python3 |
+          | Linux | arm | `{p}-{v}-linux-arm.tar.gz` | 便携源码包，需 python3 |
+          | Linux | 386 | `{p}-{v}-linux-386.tar.gz` | 便携源码包，需 python3 |
+          | FreeBSD | amd64 / 386 / arm64 / arm | `{p}-{v}-freebsd-*.tar.gz` | 便携源码包，需 python3 |
+          | Android | arm64-v8a + armeabi-v7a | `{p}-{v}-android-arm64.apk` | debug 签名，可直接安装 |
+
+          ## 安装与运行
+
+          ### Windows
+          ```bat
+          ung220z.exe            :: 交互式向导
+          ung220z.exe --help     :: 查看参数
+          ```
+          日志写在 exe 同目录，无需安装 Python。
+
+          ### Linux / FreeBSD（单文件包）
+          ```bash
+          tar -xzf {p}-{v}-linux-amd64.tar.gz
+          chmod +x ung220z
+          ./ung220z --help
+          ```
+
+          ### Linux / FreeBSD（便携源码包）
+          ```bash
+          tar -xzf {p}-{v}-freebsd-amd64.tar.gz
+          python3 -m pip install cryptography    # 可选，仅 HSAN 引擎需要
+          python3 ung220z.py --help
+          ```
+
+          ### Android
+          ```bash
+          adb install {p}-{v}-android-arm64.apk
+          ```
+          或把 apk 拷到手机点击安装（debug 签名，需允许“未知来源”）。
+          手机需连光猫 WiFi，网关默认 192.168.1.1。
+
+          ## 权限与网络
+
+          - 仅访问光猫本地地址（HTTP 80/8080、Telnet 23），不联外网
+          - Android 仅申请 INTERNET 权限（局域网）
+          - Linux/FreeBSD 无需 root
+
+          ## 常见问题
+
+          | 现象 | 处理 |
+          |---|---|
+          | `Permission denied` | `chmod +x ung220z` |
+          | 提示缺 cryptography | `pip install cryptography`（只影响 HSAN 引擎） |
+          | 连不上光猫 | 确认已连光猫 WiFi、网段 192.168.1.x、端口未被占用 |
+          | 32 位 Windows 打不开 | 改用 windows-386 包 |
+          | Linux 单文件报 `GLIBC_2.xx not found` | 该包在 Ubuntu 22.04 上构建，需 glibc ≥ 2.35；老系统改用便携源码包 |
+          | FreeBSD/Linux-arm 包不是 exe | 该包是源码包，需目标机 python3 |
+
+          ## 构建说明
+
+          - 版本：{v}；触发方式：手动 workflow_dispatch / 每月 1 日定时 / 代码 push
+          - 原始二进制、中间文件、构建日志均不入 Release，只上传压缩包与本文档
+          """)
+          open(f"release/{p}-{v}-reader.md", "w", encoding="utf-8").write(body)
+          print("reader.md 已生成")
+          PY
+          ls -lh release
+
+      - name: 删除同名旧 Release / Tag（允许重跑）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ env.PROJ }}-${{ needs.version.outputs.version }}"
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.PROJ }}-${{ needs.version.outputs.version }}
+          name: ${{ env.PROJ }}-${{ needs.version.outputs.version }}
+          body_path: release/${{ env.PROJ }}-${{ needs.version.outputs.version }}-reader.md
+          files: release/*
+          fail_on_unmatched_files: false
+          draft: false
+          prerelease: false
+          make_latest: true
+
+  # -------------------------------------- 全流程成功后清理构建缓存（R8）
+  cleanup-cache:
+    needs: [release]
+    if: needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 清理 Actions 缓存
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh cache delete --all 2>/dev/null || true
+          echo "缓存已清理"
