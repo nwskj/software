@@ -408,6 +408,9 @@ jobs:
           android.archs = arm64-v8a, armeabi-v7a
           android.accept_sdk_license = True
           android.allow_backup = True
+          # 固定 versionCode：p4a 由 app.version 推导 versionCode，
+          # “1.0.<日期>” 会算出超大数值（>2100000000），并有 null 风险，直接写死
+          android.numeric_version = 2026120401
           p4a.branch = v2024.01.21
 
           [buildozer]
@@ -424,6 +427,24 @@ jobs:
           cd "$HOME/apk"
           buildozer -v android debug 2>&1 | tee buildozer.log | tail -200
           ls -l bin/ || true
+
+      - name: 诊断 gradle（打印生成的 build.gradle 与堆栈）
+        if: always()
+        run: |
+          set +e
+          D=$(ls -d "$HOME"/apk/.buildozer/android/platform/build-*/dists/* 2>/dev/null | head -1)
+          echo "dist=$D"
+          if [ -n "$D" ]; then
+            echo "===== build.gradle (1-70) ====="
+            nl -ba "$D/build.gradle" | sed -n '1,70p'
+            echo "===== gradle-wrapper.properties ====="
+            cat "$D/gradle/wrapper/gradle-wrapper.properties"
+            echo "===== gradlew assembleDebug --stacktrace ====="
+            cd "$D" && ./gradlew assembleDebug --stacktrace 2>&1 | tail -60
+          else
+            echo "dist 目录不存在，未生成的 build.gradle"
+          fi
+          exit 0
 
       - name: 上传构建日志（失败也传，便于诊断）
         if: always()
