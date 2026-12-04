@@ -105,7 +105,17 @@ jobs:
       - name: 打包单文件 exe
         shell: pwsh
         run: |
+          $hook = "utf8_hook.py"
+          @"
+          import sys
+          for _s in (sys.stdout, sys.stderr):
+              try:
+                  _s.reconfigure(errors="replace")
+              except Exception:
+                  pass
+          "@ | Set-Content $hook -Encoding UTF8
           pyinstaller --clean --noconfirm --onefile --name ung220z `
+            --runtime-hook $hook `
             --collect-submodules ontkit --hidden-import ontkit `
             --hidden-import ung953h1 --hidden-import cryptography `
             --hidden-import cryptography.hazmat.primitives.ciphers `
