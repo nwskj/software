@@ -93,7 +93,7 @@ jobs:
           python-version: ${{ env.PYVER }}
           architecture: ${{ matrix.pyarch }}
           cache: pip
-          cache-dependency-path: .github/workflows/ung220z-tool-build.yml
+          cache-dependency-path: ung220z.py
 
       - name: 安装 PyInstaller 与依赖
         shell: pwsh
@@ -173,7 +173,7 @@ jobs:
         with:
           python-version: ${{ env.PYVER }}
           cache: pip
-          cache-dependency-path: .github/workflows/ung220z-tool-build.yml
+          cache-dependency-path: ung220z.py
 
       - name: 安装 PyInstaller
         run: |
