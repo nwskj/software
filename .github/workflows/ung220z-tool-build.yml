@@ -393,6 +393,10 @@ jobs:
           android.accept_sdk_license = True
           android.allow_backup = True
           p4a.branch = master
+
+          [buildozer]
+          log_level = 2
+          warn_on_root = 1
           EOF
           sed -i 's/^          //' "$APP/buildozer.spec"
           head -25 "$APP/buildozer.spec"
@@ -400,10 +404,18 @@ jobs:
 
       - name: buildozer 构建 debug APK
         run: |
-          set -x
+          set -o pipefail
           cd "$HOME/apk"
-          buildozer -v android debug 2>&1 | tail -100
+          buildozer -v android debug 2>&1 | tee buildozer.log | tail -200
           ls -l bin/ || true
+
+      - name: 上传构建日志（失败也传，便于诊断）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-build-log
+          path: /home/runner/apk/buildozer.log
+          if-no-files-found: ignore
 
       - name: 校验并重命名 APK
         run: |
