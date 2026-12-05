@@ -162,7 +162,7 @@ jobs:
           tar xzf ssl.tgz
           (
             cd openssl-3.0.16
-            OPTS="--prefix=$P --libdir=lib no-shared no-tests no-async"
+            OPTS="--prefix=$P --libdir=lib no-shared enable-legacy no-tests no-async"
             if [ -n "$PRE" ] && [ "$NAME" != "linux-386" ]; then
               env -u CC -u CXX -u AR -u RANLIB perl ./Configure "$SSL_TGT" --cross-compile-prefix="$PRE" $OPTS
             else
@@ -399,7 +399,7 @@ jobs:
 
           curl -fsSL -o ssl.tgz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz
           tar xzf ssl.tgz
-          ( cd openssl-3.0.16 && env -u CC -u CXX -u AR -u RANLIB perl ./Configure "$SSL_TGT" --cross-compile-prefix="${PREFIX}-" --prefix="$P" --libdir=lib no-shared no-tests no-async \
+          ( cd openssl-3.0.16 && env -u CC -u CXX -u AR -u RANLIB perl ./Configure "$SSL_TGT" --cross-compile-prefix="${PREFIX}-" --prefix="$P" --libdir=lib no-shared enable-legacy no-tests no-async \
               && make -j"$(nproc)" build_sw >/dev/null && make install_sw >/dev/null )
 
           curl -fsSL https://github.com/libexpat/libexpat/releases/download/R_2_6_3/expat-2.6.3.tar.gz | tar xz
@@ -585,7 +585,7 @@ jobs:
             # FreeBSD 基础系统不带静态 OpenSSL，这里从源码编一份静态版
             ( cd /tmp && curl -fsSL -o ssl.tgz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz \
               && tar xzf ssl.tgz && cd openssl-3.0.16 \
-              && ./Configure BSD-x86_64 --prefix=/tmp/ssl-out --libdir=lib no-shared no-tests no-async \
+              && ./Configure BSD-x86_64 --prefix=/tmp/ssl-out --libdir=lib no-shared enable-legacy no-tests no-async \
               && make -j"$(sysctl -n hw.ncpu)" build_sw >/dev/null && make install_sw >/dev/null )
             ls /tmp/ssl-out/lib
             autoreconf -fi
