@@ -163,9 +163,12 @@ jobs:
           ( cd libass-0.14.0
             export PKG_CONFIG_PATH="$P/lib/pkgconfig"
             ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-fontconfig \
+              --disable-require-system-font-provider \
               CC="$CCB" CFLAGS="$EXTRA -I$P/include -I$P/include/freetype2" LDFLAGS="$EXTRA -L$P/lib" \
               FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype"
             make -j"$(nproc)" >/dev/null && make install >/dev/null )
+          # 手写 libass.pc：把静态依赖链写全，避免 ffmpeg 的 pkg-config 链接测试失败
+          printf 'prefix=%s\nlibdir=%s/lib\nincludedir=%s/include\n\nName: libass\nVersion: 0.14.0\nLibs: -L${libdir} -lass -lfribidi -lfreetype -lz\nCflags: -I${includedir}\n' "$P" "$P" "$P" > "$P/lib/pkgconfig/libass.pc"
 
           # ffnvcodec（NVENC/NVDEC/CUVID 头文件，仅编译期需要，运行时 dlopen 驱动）
           git clone --depth 1 https://github.com/FFmpeg/nv-codec-headers.git nvh
@@ -273,9 +276,19 @@ jobs:
           release: '14.3'
           usesh: true
           prepare: |
-            pkg install -y gmake nasm pkgconf git python3 curl zip libx264 lame opus libass freetype2 fribidi
+            pkg install -y gmake nasm pkgconf git python3 curl zip libx264 lame opus freetype2 fribidi
           run: |
             set -ex
+            set -e
+            # FreeBSD 源里的 multimedia/libass 版本/依赖不稳定，直接源码编 0.14.0（无 harfbuzz 依赖）
+            fetch -q https://github.com/libass/libass/releases/download/0.14.0/libass-0.14.0.tar.xz || curl -fsSLO https://github.com/libass/libass/releases/download/0.14.0/libass-0.14.0.tar.xz
+            tar xJf libass-0.14.0.tar.xz
+            cd libass-0.14.0
+            ./configure --prefix=/usr/local --enable-static --disable-shared --disable-fontconfig \
+              --disable-require-system-font-provider \
+              FREETYPE_CFLAGS="-I/usr/local/include/freetype2" FREETYPE_LIBS="-L/usr/local/lib -lfreetype"
+            gmake -j"$(sysctl -n hw.ncpu)" && gmake install
+            cd ..
             git clone --depth 1 --branch "n${{ needs.prepare.outputs.version }}" https://github.com/FFmpeg/FFmpeg.git src
             cd src
             ./configure --cc=cc --cxx=c++ --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
