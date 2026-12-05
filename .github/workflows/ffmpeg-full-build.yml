@@ -312,6 +312,7 @@ jobs:
               --disable-require-system-font-provider \
               FREETYPE_CFLAGS="-I/usr/local/include/freetype2" FREETYPE_LIBS="-L/usr/local/lib -lfreetype"
             gmake -j"$(sysctl -n hw.ncpu)" && gmake install
+            printf 'prefix=/usr/local\nlibdir=/usr/local/lib\nincludedir=/usr/local/include\n\nName: libass\nDescription: libass subtitle renderer\nVersion: 0.14.0\nLibs: -L${libdir} -lass -lfribidi -lfreetype\nCflags: -I${includedir} -I${includedir}/freetype2\n' > /usr/local/lib/pkgconfig/libass.pc
             cd ..
             git clone --depth 1 --branch "n${{ needs.prepare.outputs.version }}" https://github.com/FFmpeg/FFmpeg.git src
             cd src
@@ -320,7 +321,8 @@ jobs:
               --disable-ffplay --disable-autodetect --enable-small \
               --enable-static --disable-shared --enable-gpl \
               --enable-libx264 --enable-libmp3lame --enable-libopus --enable-libass --enable-libfreetype --enable-libfribidi \
-              --extra-cflags="-Os -I/usr/local/include" --extra-ldflags="-L/usr/local/lib" \
+              --extra-cflags="-Os -I/usr/local/include -I/usr/local/include/freetype2" \
+              --extra-ldflags="-L/usr/local/lib" --extra-libs="-lass -lfribidi -lfreetype -lm" \
               --prefix="${{ github.workspace }}/ffmpeg-full-${{ needs.prepare.outputs.version }}"
             gmake -j"$(sysctl -n hw.ncpu)"
             gmake install
