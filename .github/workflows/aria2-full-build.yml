@@ -222,12 +222,15 @@ jobs:
           [ -n "$HOST" ] && ARGS="$ARGS --host=$HOST"
           # 386 的 conftest 在 -static -m32 下会因缺 32 位静态系统库失败，链接阶段再补 -static
           if [ "$NAME" = "linux-386" ]; then LDF="-L$P/lib -m32"; else LDF="-L$P/lib -static $M32"; fi
+          SYS_LIBS="-lssl -lcrypto -lssh2 -lcares -lxml2 -lexpat -lsqlite3 -luv -lz -ldl -lpthread -lrt"
+          # 386 缺 32 位静态系统库，探针阶段不带 LIBS，链接阶段再补
+          if [ "$NAME" = "linux-386" ]; then LIBS_FOR_CONF=""; else LIBS_FOR_CONF="$SYS_LIBS"; fi
           export PKG_CONFIG_PATH="$P/lib/pkgconfig" CPPFLAGS="-I$P/include" \
                  LDFLAGS="$LDF" \
-                 LIBS="-lssl -lcrypto -lssh2 -lcares -lxml2 -lexpat -lsqlite3 -luv -lz -ldl -lpthread -lrt"
+                 LIBS="$LIBS_FOR_CONF"
           CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2 $M32" CXXFLAGS="-O2 $M32" ./configure $ARGS
           if [ "$NAME" = "linux-386" ]; then
-            make -j"$(nproc)" LDFLAGS="-L$P/lib -static -m32"
+            make -j"$(nproc)" LDFLAGS="-L$P/lib -static -m32" LIBS="$SYS_LIBS"
           else
             make -j"$(nproc)"
           fi
