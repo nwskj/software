@@ -205,6 +205,8 @@ jobs:
           pkg-config --exists libmfx && OPT="$OPT --enable-libmfx"
 
           export PKG_CONFIG_PATH="$P/lib/pkgconfig:$P/share/pkgconfig"
+          LIBSX="-lass -lfribidi -lfreetype -lz -lm"
+          case "$NAME" in windows-*) LIBSX="-lass -lfribidi -lfreetype -lz" ;; *) LIBSX="$LIBSX -lpthread" ;; esac
           ./configure $CFG $OPT \
             --disable-doc --disable-debug --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages \
             --disable-ffplay --disable-autodetect --enable-small \
@@ -214,7 +216,8 @@ jobs:
             --extra-cflags="-Os $([ "$NAME" = linux-386 ] && echo -m32) -ffunction-sections -fdata-sections -I$P/include -I$P/include/freetype2" \
             --extra-ldflags="-Wl,--gc-sections -L$P/lib -static" \
             --pkg-config-flags="--static" \
-            --prefix="$GITHUB_WORKSPACE/${PROJ}-${VERSION}"
+            --extra-libs="$LIBSX" \
+            --prefix="$GITHUB_WORKSPACE/${PROJ}-${VERSION}" || { echo "=== configure 失败，config.log 尾部 ==="; tail -60 ffbuild/config.log; exit 1; }
           make -j"$(nproc)"
           make install
           "${CROSS}strip" "$GITHUB_WORKSPACE/${PROJ}-${VERSION}/bin/ffmpeg"* 2>/dev/null || true
