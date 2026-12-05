@@ -129,12 +129,13 @@ jobs:
 
           # x264（H.264 编码，体积关键依赖，只留 8bit）
           curl -fsSL https://code.videolan.org/videolan/x264/-/archive/stable/x264-stable.tar.gz | tar xz
+          ASMOPT=""; case "$NAME" in *-386) ASMOPT="--disable-asm" ;; esac
           ( cd x264-stable && CC="$CCB" ./configure --host=$(echo "${CROSS:-$(gcc -dumpmachine)}" | sed 's/-$//') \
-              --prefix="$P" --enable-static --enable-strip --disable-opencl --bit-depth=8 \
+              --prefix="$P" --enable-static --enable-strip --disable-opencl --bit-depth=8 $ASMOPT \
               --extra-cflags="$EXTRA -fPIC" --extra-ldflags="$EXTRA" --disable-cli && make -j"$(nproc)" >/dev/null && make install >/dev/null ) || \
           ( echo "x264 用备用源重试"; curl -fsSL https://github.com/mirror/x264/archive/refs/heads/stable.tar.gz | tar xz; \
             cd x264-stable 2>/dev/null || cd x264-stable-*; \
-            CC="$CCB" ./configure --prefix="$P" --enable-static --enable-strip --disable-opencl --bit-depth=8 --extra-cflags="$EXTRA -fPIC" --extra-ldflags="$EXTRA" --disable-cli && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+            CC="$CCB" ./configure --prefix="$P" --enable-static --enable-strip --disable-opencl --bit-depth=8 $ASMOPT --extra-cflags="$EXTRA -fPIC" --extra-ldflags="$EXTRA" --disable-cli && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           # lame（MP3 编码）
           curl -fsSL https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz | tar xz
@@ -157,11 +158,11 @@ jobs:
           ( cd fribidi-1.0.16 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-docs \
               CC="$CCB" CFLAGS="$EXTRA" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
-          # libass（字幕烧录）
-          curl -fsSL https://github.com/libass/libass/releases/download/0.17.3/libass-0.17.3.tar.xz | tar xJ
-          ( cd libass-0.17.3 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared \
-              --disable-fontconfig --disable-libunibreak \
-              CC="$CCB" CFLAGS="$EXTRA -I$P/include" LDFLAGS="-L$P/lib" \
+          # libass（字幕烧录）—— 用 0.15.3：harfbuzz 为可选，0.16+ 强制依赖 harfbuzz 且需 glib/meson，静态化代价过大
+          curl -fsSL https://github.com/libass/libass/releases/download/0.15.3/libass-0.15.3.tar.xz | tar xJ
+          ( cd libass-0.15.3 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared \
+              --disable-harfbuzz --disable-fontconfig --disable-libunibreak \
+              CC="$CCB" CFLAGS="$EXTRA -I$P/include" LDFLAGS="$EXTRA -L$P/lib" \
               FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype" \
               && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
@@ -202,7 +203,7 @@ jobs:
           export PKG_CONFIG_PATH="$P/lib/pkgconfig:$P/share/pkgconfig"
           ./configure $CFG $OPT \
             --disable-doc --disable-debug --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages \
-            --disable-ffplay --disable-postproc --disable-autodetect --enable-small \
+            --disable-ffplay --disable-autodetect --enable-small \
             --enable-static --disable-shared \
             --enable-gpl --enable-libx264 --enable-libmp3lame --enable-libopus \
             --enable-libass --enable-libfreetype --enable-libfribidi \
@@ -277,7 +278,7 @@ jobs:
             git clone --depth 1 --branch "n${{ needs.prepare.outputs.version }}" https://github.com/FFmpeg/FFmpeg.git src
             cd src
             ./configure --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
-              --disable-ffplay --disable-postproc --disable-autodetect --enable-small \
+              --disable-ffplay --disable-autodetect --enable-small \
               --enable-static --disable-shared --enable-gpl \
               --enable-libx264 --enable-libmp3lame --enable-libopus --enable-libass --enable-libfreetype --enable-libfribidi \
               --extra-cflags="-Os -I/usr/local/include" --extra-ldflags="-L/usr/local/lib" \
