@@ -92,12 +92,13 @@ jobs:
       matrix:
         include:
           - { name: linux-amd64, host: "",                  cc: gcc,                      cxx: g++,                      verify: native,        ssl: linux-x86_64 }
-          - { name: linux-386,   host: i686-linux-gnu,      cc: "gcc -m32",               cxx: "g++ -m32",               verify: qemu-i386,     ssl: linux-x86 }
+          - { name: linux-386,   host: i686-linux-gnu,      cc: gcc,                      cxx: g++,                      verify: qemu-i386,     ssl: linux-x86, m32: "-m32" }
           - { name: linux-arm64, host: aarch64-linux-gnu,   cc: aarch64-linux-gnu-gcc,    cxx: aarch64-linux-gnu-g++,    verify: qemu-aarch64,  ssl: linux-aarch64 }
           - { name: linux-arm,   host: arm-linux-gnueabihf, cc: arm-linux-gnueabihf-gcc,  cxx: arm-linux-gnueabihf-g++,  verify: qemu-arm,      ssl: linux-armv4 }
     env:
       NAME: ${{ matrix.name }}
       HOST: ${{ matrix.host }}
+      M32: ${{ matrix.m32 || '' }}
       MYCC: ${{ matrix.cc }}
       MYCXX: ${{ matrix.cxx }}
       VERIFY: ${{ matrix.verify }}
@@ -154,7 +155,7 @@ jobs:
 
           # zlib
           curl -fsSL https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz | tar xz
-          ( cd zlib-1.3.1 && CC="$CCB" CFLAGS="-O2 -fPIC" ./configure --static --prefix="$P" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+          ( cd zlib-1.3.1 && CC="$CCB" CFLAGS="-O2 -fPIC $M32" ./configure --static --prefix="$P" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           # OpenSSL（全静态，无 shared）
           curl -fsSL -o ssl.tgz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz
@@ -173,7 +174,7 @@ jobs:
 
           # expat
           curl -fsSL https://github.com/libexpat/libexpat/releases/download/R_2_6_3/expat-2.6.3.tar.gz | tar xz
-          ( cd expat-2.6.3 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" --enable-static --disable-shared --without-docbook --without-examples --without-tests CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+          ( cd expat-2.6.3 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" --enable-static --disable-shared --without-docbook --without-examples --without-tests CFLAGS="-O2 $M32" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           # libxml2（只要 XML 解析，不要 python/lzma/icu）
           curl -fsSL https://download.gnome.org/sources/libxml2/2.12/libxml2-2.12.7.tar.xz | tar xJ
@@ -184,13 +185,13 @@ jobs:
           # c-ares
           curl -fsSL https://github.com/c-ares/c-ares/releases/download/v1.34.2/c-ares-1.34.2.tar.gz | tar xz
           ( cd c-ares-1.34.2 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" --enable-static --disable-shared \
-              --disable-tests --disable-tools CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+              --disable-tests --disable-tools CFLAGS="-O2 $M32" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           # libssh2（SFTP / SCP）
           curl -fsSL https://github.com/libssh2/libssh2/releases/download/libssh2-1.11.1/libssh2-1.11.1.tar.gz | tar xz
           ( cd libssh2-1.11.1 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" --enable-static --disable-shared \
               --with-openssl --with-zlib="$P" --disable-examples-build --disable-tests \
-              CPPFLAGS="-I$P/include" LDFLAGS="-L$P/lib" CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+              CPPFLAGS="-I$P/include" LDFLAGS="-L$P/lib" CFLAGS="-O2 $M32" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           # sqlite3（BT 断点续传 / 种子缓存）
           curl -fsSL -o sqlite.zip https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip
@@ -203,7 +204,7 @@ jobs:
           # libuv（WebSocket / XML-RPC 事件循环必需）
           curl -fsSL https://github.com/libuv/libuv/archive/refs/tags/v1.48.0.tar.gz | tar xz
           ( cd libuv-1.48.0 && ./autogen.sh >/dev/null 2>&1 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" \
-              --enable-static --disable-shared CFLAGS="-O2 -fPIC" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+              --enable-static --disable-shared CFLAGS="-O2 -fPIC $M32" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           ls "$P/lib" | sort
           echo "静态依赖就绪"
@@ -220,9 +221,9 @@ jobs:
                 --with-libuv --with-libxml2 --with-libexpat --with-sqlite3 --with-libcares --with-libssh2 --with-libz"
           [ -n "$HOST" ] && ARGS="$ARGS --host=$HOST"
           export PKG_CONFIG_PATH="$P/lib/pkgconfig" CPPFLAGS="-I$P/include" \
-                 LDFLAGS="-L$P/lib -static" \
+                 LDFLAGS="-L$P/lib -static $M32" \
                  LIBS="-lssl -lcrypto -lssh2 -lcares -lxml2 -lexpat -lsqlite3 -luv -lz -ldl -lpthread -lrt"
-          CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2" CXXFLAGS="-O2" ./configure $ARGS
+          CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2 $M32" CXXFLAGS="-O2 $M32" ./configure $ARGS
           make -j"$(nproc)"
           ls -lh src/aria2c
           file src/aria2c
