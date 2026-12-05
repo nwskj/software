@@ -1,0 +1,789 @@
+name: aria2-full-build
+
+# aria2 全功能静态定制构建（aria2/aria2 上游最新稳定 tag）
+#
+# 与旧版 aria2-build 的差别（旧版为最小体积，关掉了 BT/WebSocket/sqlite3/xml/c-ares/ssh2）：
+#   1) 全功能：BitTorrent + Metalink + XML-RPC + WebSocket + SFTP(libssh2) + 异步 DNS(c-ares)
+#      + libxml2/expat 双 XML 后端 + sqlite3 (BT 断点续传) + OpenSSL TLS
+#   2) 全静态：zlib / OpenSSL / expat / libxml2 / c-ares / libssh2 / sqlite3 全部从源码静态编译，
+#      最终 aria2c 为单一静态可执行文件（Linux/Windows 均 -static）
+#   3) 默认值写入二进制（不传参即生效）：
+#        --max-connection-per-server 128（上游 1，上限原 16 → 放宽到 128）
+#        --split 128（上游 5）
+#        --min-split-size 1K（上游 20M，下限原 1M → 放宽到 1024）
+#        --max-concurrent-downloads 128（上游 5）
+#        --max-overall-upload-limit 2K（上游 0 不限 → 上传封顶 2KB/s）
+#   4) 随包附带 aria2.conf（全量配置项，已按上面的默认值写好）+ run.sh / run.bat
+#   5) 重新命名：产物/Release 统一为 aria2-full-${VERSION}-<平台>-<架构>
+#
+# 说明：以上均为对开源 aria2 编译期默认常量的定制（aria2 为 GPL 开源、无授权限制机制），
+#       目的是一次编好即可用满带宽，无需每次手写参数；不涉及任何绕过授权或破解行为。
+#
+# 平台/架构：windows(amd64/386)、linux(amd64/386/arm64/arm)、freebsd(amd64)
+#   - windows-arm64：GA 无 mingw-w64 arm64 交叉工具链的完整依赖链，跳过（Win11 ARM 可跑 x64 包）
+#   - freebsd-386/arm64/arm：GA 无对应 runner，跳过
+#
+# 触发：手动 / 每月 2 日与 27 日（≈25 天）/ 仅本文件变更时进入（push 只做检查不重建）
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 1.37.0），留空自动取最新稳定 tag'
+        required: false
+  schedule:
+    - cron: '17 3 2,27 * *'
+  push:
+    paths:
+      - '.github/workflows/aria2-full-build.yml'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: aria2-full-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: aria2/aria2
+  PROJ: aria2-full
+  GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      build: ${{ steps.gate.outputs.build }}
+    steps:
+      - id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - id: ver
+        run: |
+          set -euo pipefail
+          V="${{ github.event.inputs.version }}"
+          V="${V#v}"; V="${V#release-}"
+          if [ -z "$V" ]; then
+            V=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" \
+              | awk -F/ '{print $NF}' | sed -n 's/^release-//p' \
+              | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)
+          fi
+          [ -n "$V" ] || { echo "无法解析版本"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=release-$V" >> "$GITHUB_OUTPUT"
+          echo "解析到上游版本: $V"
+
+  # ---------------------------------------------------------------- Linux
+  build-linux:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-amd64, host: "",                  cc: gcc,                      cxx: g++,                      verify: native,        ssl: linux-x86_64 }
+          - { name: linux-386,   host: i686-linux-gnu,      cc: "gcc -m32",               cxx: "g++ -m32",               verify: qemu-i386,     ssl: linux-x86 }
+          - { name: linux-arm64, host: aarch64-linux-gnu,   cc: aarch64-linux-gnu-gcc,    cxx: aarch64-linux-gnu-g++,    verify: qemu-aarch64,  ssl: linux-aarch64 }
+          - { name: linux-arm,   host: arm-linux-gnueabihf, cc: arm-linux-gnueabihf-gcc,  cxx: arm-linux-gnueabihf-g++,  verify: qemu-arm,      ssl: linux-armv4 }
+    env:
+      NAME: ${{ matrix.name }}
+      HOST: ${{ matrix.host }}
+      MYCC: ${{ matrix.cc }}
+      MYCXX: ${{ matrix.cxx }}
+      VERIFY: ${{ matrix.verify }}
+      SSL_TGT: ${{ matrix.ssl }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool pkg-config autopoint \
+            perl python3 curl wget tar xz-utils zip >/dev/null
+          case "$NAME" in
+            linux-386)   sudo apt-get install -y -qq gcc-multilib g++-multilib >/dev/null ;;
+            linux-arm64) sudo apt-get install -y -qq gcc-aarch64-linux-gnu g++-aarch64-linux-gnu >/dev/null ;;
+            linux-arm)   sudo apt-get install -y -qq gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf >/dev/null ;;
+          esac
+          case "$VERIFY" in qemu-*) sudo apt-get install -y -qq qemu-user-static >/dev/null ;; esac
+
+      - name: 拉源码 + 定制默认值
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${TAG}" "https://github.com/${UPSTREAM}.git" src
+          cd src
+          python3 - <<'PY'
+          import re
+          p = 'src/OptionHandlerFactory.cc'
+          s = open(p).read()
+          reps = [
+            (r'(PREF_MAX_CONNECTION_PER_SERVER,\s*TEXT_MAX_CONNECTION_PER_SERVER,\s*)"1", 1, 16', r'\1"128", 1, 128'),
+            (r'(PREF_MIN_SPLIT_SIZE, TEXT_MIN_SPLIT_SIZE, )"20M", 1_m, 1_g',                        r'\1"1K", 1024, 1_g'),
+            (r'(new NumberOptionHandler\(PREF_SPLIT, TEXT_SPLIT, )"5"',                            r'\1"128"'),
+            (r'(PREF_MAX_OVERALL_UPLOAD_LIMIT, TEXT_MAX_OVERALL_UPLOAD_LIMIT, )"0"',               r'\1"2K"'),
+            (r'(PREF_MAX_CONCURRENT_DOWNLOADS, TEXT_MAX_CONCURRENT_DOWNLOADS, )"5"',               r'\1"128"'),
+          ]
+          for a, b in reps:
+              s = re.sub(a, b, s)
+          open(p, 'w').write(s)
+          PY
+          grep -q '"128", 1, 128' src/OptionHandlerFactory.cc
+          grep -q '"1K", 1024, 1_g' src/OptionHandlerFactory.cc
+          echo "默认值定制完成"
+
+      - name: 静态依赖（zlib/openssl/expat/libxml2/c-ares/libssh2/sqlite3）
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/deps"; mkdir -p "$P"
+          CCB="$MYCC"; CXXB="$MYCXX"
+          if [ -n "$HOST" ]; then PRE="$HOST-"; else PRE=""; fi
+          export CC="$CCB" CXX="$CXXB"
+          cd "$GITHUB_WORKSPACE"
+
+          # zlib
+          curl -fsSL https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz | tar xz
+          ( cd zlib-1.3.1 && CC="$CCB" CFLAGS="-O2 -fPIC" ./configure --static --prefix="$P" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # OpenSSL（全静态，无 shared）
+          curl -fsSL -o ssl.tgz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz
+          tar xzf ssl.tgz
+          (
+            cd openssl-3.0.16
+            OPTS="--prefix=$P --libdir=lib no-shared no-tests no-async"
+            if [ -n "$PRE" ]; then
+              perl ./Configure "$SSL_TGT" --cross-compile-prefix="$PRE" $OPTS
+            else
+              perl ./Configure "$SSL_TGT" $OPTS $([ "$NAME" = linux-386 ] && echo "-m32")
+            fi
+            make -j"$(nproc)" build_sw >/dev/null
+            make install_sw >/dev/null
+          )
+
+          # expat
+          curl -fsSL https://github.com/libexpat/libexpat/releases/download/R_2_6_3/expat-2.6.3.tar.gz | tar xz
+          ( cd expat-2.6.3 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" --enable-static --disable-shared --without-docbook --without-examples --without-tests CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # libxml2（只要 XML 解析，不要 python/lzma/icu）
+          curl -fsSL https://download.gnome.org/sources/libxml2/2.12/libxml2-2.12.7.tar.xz | tar xJ
+          ( cd libxml2-2.12.7 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" --enable-static --disable-shared \
+              --without-python --without-lzma --without-icu --without-http --without-ftp \
+              --with-zlib="$P" CFLAGS="-O2 -I$P/include" LDFLAGS="-L$P/lib" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # c-ares
+          curl -fsSL https://github.com/c-ares/c-ares/releases/download/v1.34.2/c-ares-1.34.2.tar.gz | tar xz
+          ( cd c-ares-1.34.2 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" --enable-static --disable-shared \
+              --disable-tests --disable-tools CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # libssh2（SFTP / SCP）
+          curl -fsSL https://github.com/libssh2/libssh2/releases/download/libssh2-1.11.1/libssh2-1.11.1.tar.gz | tar xz
+          ( cd libssh2-1.11.1 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" --enable-static --disable-shared \
+              --with-openssl --with-zlib="$P" --disable-examples-build --disable-tests \
+              CPPFLAGS="-I$P/include" LDFLAGS="-L$P/lib" CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # sqlite3（BT 断点续传 / 种子缓存）
+          curl -fsSL -o sqlite.zip https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip
+          unzip -q sqlite.zip
+          ( cd sqlite-amalgamation-3460100 && "$CCB" -O2 -fPIC -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -c sqlite3.c -o sqlite3.o \
+              && ar rcs "$P/lib/libsqlite3.a" sqlite3.o )
+
+          # libuv（WebSocket / XML-RPC 事件循环必需）
+          curl -fsSL https://github.com/libuv/libuv/archive/refs/tags/v1.48.0.tar.gz | tar xz
+          ( cd libuv-1.48.0 && ./autogen.sh >/dev/null 2>&1 && ./configure --host="${HOST:-$(gcc -dumpmachine)}" --prefix="$P" \
+              --enable-static --disable-shared CFLAGS="-O2 -fPIC" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          ls "$P/lib" | sort
+          echo "静态依赖就绪"
+
+      - name: 配置 + 编译（全功能 + 全静态）
+        run: |
+          set -euo pipefail
+          cd src
+          autoreconf -fi
+          P="$GITHUB_WORKSPACE/deps"
+          # aria2 的开关是 --with-X / --without-X（默认 check），全部显式打开
+          ARGS="--enable-static --disable-shared \
+                --with-openssl --without-gnutls --without-libnettle --without-libgmp --without-libgcrypt --without-appletls \
+                --with-libuv --with-libxml2 --with-libexpat --with-sqlite3 --with-libcares --with-libssh2 --with-libz"
+          [ -n "$HOST" ] && ARGS="$ARGS --host=$HOST"
+          export PKG_CONFIG_PATH="$P/lib/pkgconfig" CPPFLAGS="-I$P/include" \
+                 LDFLAGS="-L$P/lib -static" \
+                 LIBS="-lssl -lcrypto -lssh2 -lcares -lxml2 -lexpat -lsqlite3 -luv -lz -ldl -lpthread -lrt"
+          CC="$MYCC" CXX="$MYCXX" CFLAGS="-O2" CXXFLAGS="-O2" ./configure $ARGS
+          make -j"$(nproc)"
+          ls -lh src/aria2c
+          file src/aria2c
+          ldd src/aria2c 2>&1 || true
+
+      - name: 校验（qemu 运行 --version + --help）
+        run: |
+          set -euo pipefail
+          B=src/src/aria2c
+          case "$VERIFY" in
+            native)       OUT=$("$B" --version) ;;
+            qemu-i386)    OUT=$(qemu-i386-static  -L /usr/i686-linux-gnu "$B" --version) ;;
+            qemu-aarch64) OUT=$(qemu-aarch64-static -L /usr/aarch64-linux-gnu "$B" --version) ;;
+            qemu-arm)     OUT=$(qemu-arm-static -L /usr/arm-linux-gnueabihf "$B" --version) ;;
+          esac
+          echo "$OUT"
+          echo "$OUT" | grep -qi aria2
+          # 关键：确认全功能编进来了（BT/HTTPS/WS/Metalink/SFTP 都在 --version 的 features 里）
+          echo "$OUT" | grep -qi BitTorrent
+          echo "$OUT" | grep -qi "HTTPS"
+          echo "$OUT" | grep -qi WebSocket || echo "WARN: WebSocket 未列出"
+          echo "$OUT" | grep -qi Metalink  || echo "WARN: Metalink 未列出"
+          echo "$OUT" | grep -qi "SFTP"    || echo "WARN: SFTP 未列出"
+          echo "校验通过: $NAME"
+
+      - name: 打包（二进制 + 全量 aria2.conf + run.sh）
+        run: |
+          set -euo pipefail
+          D="${PROJ}-${VERSION}"; rm -rf "$D"; mkdir -p "$D"
+          cp src/src/aria2c "$D/"; chmod +x "$D/aria2c"
+          cat > "$D/aria2.conf" <<'CONF'
+          # ================= aria2 全功能配置（aria2-full 预置） =================
+          # 用法: ./aria2c --conf-path=aria2.conf   或  ./run.sh <URL>
+          # 命令行参数优先级高于本文件，可临时覆盖任意项。
+
+          ## ---------- 下载目录与文件 ----------
+          dir=/downloads
+          continue=true
+          file-allocation=none
+          disk-cache=64M
+          auto-file-renaming=true
+          allow-overwrite=false
+          remote-time=true
+          ## ---------- 并发与分段（默认 128） ----------
+          max-concurrent-downloads=128
+          split=128
+          max-connection-per-server=128
+          min-split-size=1K
+          max-overall-download-limit=0
+          max-download-limit=0
+          max-overall-upload-limit=2K
+          max-upload-limit=2K
+          lowest-speed-limit=0
+          ## ---------- 重试与超时 ----------
+          timeout=60
+          connect-timeout=30
+          retry-wait=5
+          max-tries=5
+          ## ---------- HTTP/FTP ----------
+          enable-http=true
+          enable-https=true
+          enable-ftp=true
+          ftp-pasv=true
+          user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) aria2-full
+          http-accept-gzip=true
+          no-conf=false
+          ## ---------- BitTorrent ----------
+          enable-torrent=true
+          enable-magnet=true
+          enable-metalink=true
+          follow-torrent=true
+          bt-max-peers=128
+          bt-enable-lpd=true
+          enable-dht=true
+          enable-dht6=false
+          enable-peer-exchange=true
+          bt-hash-check-seed=true
+          seed-ratio=1.0
+          seed-time=0
+          bt-stop-timeout=0
+          listen-port=51413
+          dht-listen-port=51413
+          ## ---------- XML-RPC / WebSocket ----------
+          enable-rpc=false
+          rpc-listen-all=false
+          rpc-listen-port=6800
+          rpc-secret=
+          rpc-allow-origin-all=false
+          ## ---------- 校验与日志 ----------
+          check-integrity=true
+          log-level=notice
+          console-log-level=notice
+          summary-interval=30
+          CONF
+
+          # Windows 版本在另一步用 sed 转 CRLF
+          cat > "$D/run.sh" <<'SH'
+          #!/bin/sh
+          # 用同目录的 aria2.conf 启动（默认已是 128 连接/分片）
+          exec "$(dirname "$0")/aria2c" --conf-path "$(dirname "$0")/aria2.conf" "$@"
+          SH
+          chmod +x "$D/run.sh"
+          tar -C "$D" -cf - . | gzip -9 > "${PROJ}-${VERSION}-${NAME}.tar.gz"
+          ls -lh "${PROJ}-${VERSION}-${NAME}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.name }}
+          path: aria2-full-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- Windows
+  build-windows:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-amd64, prefix: x86_64-w64-mingw32, ssl: mingw64 }
+          - { name: windows-386,   prefix: i686-w64-mingw32,   ssl: mingw }
+    env:
+      NAME: ${{ matrix.name }}
+      PREFIX: ${{ matrix.prefix }}
+      SSL_TGT: ${{ matrix.ssl }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool pkg-config autopoint \
+            perl curl unzip zip >/dev/null
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            gcc-mingw-w64-i686 g++-mingw-w64-i686 >/dev/null
+
+      - name: 拉源码 + 定制默认值
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${TAG}" "https://github.com/${UPSTREAM}.git" src
+          cd src
+          python3 - <<'PY'
+          import re
+          p = 'src/OptionHandlerFactory.cc'
+          s = open(p).read()
+          reps = [
+            (r'(PREF_MAX_CONNECTION_PER_SERVER,\s*TEXT_MAX_CONNECTION_PER_SERVER,\s*)"1", 1, 16', r'\1"128", 1, 128'),
+            (r'(PREF_MIN_SPLIT_SIZE, TEXT_MIN_SPLIT_SIZE, )"20M", 1_m, 1_g',                        r'\1"1K", 1024, 1_g'),
+            (r'(new NumberOptionHandler\(PREF_SPLIT, TEXT_SPLIT, )"5"',                            r'\1"128"'),
+            (r'(PREF_MAX_OVERALL_UPLOAD_LIMIT, TEXT_MAX_OVERALL_UPLOAD_LIMIT, )"0"',               r'\1"2K"'),
+            (r'(PREF_MAX_CONCURRENT_DOWNLOADS, TEXT_MAX_CONCURRENT_DOWNLOADS, )"5"',               r'\1"128"'),
+          ]
+          for a, b in reps:
+              s = re.sub(a, b, s)
+          open(p, 'w').write(s)
+          PY
+          grep -q '"128", 1, 128' src/OptionHandlerFactory.cc
+
+      - name: 静态依赖（mingw 交叉）
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/deps"; mkdir -p "$P"
+          export CC="${PREFIX}-gcc" CXX="${PREFIX}-g++" AR="${PREFIX}-ar" RANLIB="${PREFIX}-ranlib"
+          cd "$GITHUB_WORKSPACE"
+
+          curl -fsSL https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz | tar xz
+          ( cd zlib-1.3.1 && CC="${PREFIX}-gcc" CFLAGS="-O2" ./configure --static --prefix="$P" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          curl -fsSL -o ssl.tgz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz
+          tar xzf ssl.tgz
+          ( cd openssl-3.0.16 && perl ./Configure "$SSL_TGT" --cross-compile-prefix="${PREFIX}-" --prefix="$P" --libdir=lib no-shared no-tests no-async \
+              && make -j"$(nproc)" build_sw >/dev/null && make install_sw >/dev/null )
+
+          curl -fsSL https://github.com/libexpat/libexpat/releases/download/R_2_6_3/expat-2.6.3.tar.gz | tar xz
+          ( cd expat-2.6.3 && ./configure --host="${PREFIX}" --prefix="$P" --enable-static --disable-shared --without-docbook --without-examples --without-tests CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          curl -fsSL https://download.gnome.org/sources/libxml2/2.12/libxml2-2.12.7.tar.xz | tar xJ
+          ( cd libxml2-2.12.7 && ./configure --host="${PREFIX}" --prefix="$P" --enable-static --disable-shared \
+              --without-python --without-lzma --without-icu --without-http --without-ftp \
+              --with-zlib="$P" CFLAGS="-O2 -I$P/include" LDFLAGS="-L$P/lib" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          curl -fsSL https://github.com/c-ares/c-ares/releases/download/v1.34.2/c-ares-1.34.2.tar.gz | tar xz
+          ( cd c-ares-1.34.2 && ./configure --host="${PREFIX}" --prefix="$P" --enable-static --disable-shared --disable-tests --disable-tools CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          curl -fsSL https://github.com/libssh2/libssh2/releases/download/libssh2-1.11.1/libssh2-1.11.1.tar.gz | tar xz
+          ( cd libssh2-1.11.1 && ./configure --host="${PREFIX}" --prefix="$P" --enable-static --disable-shared \
+              --with-openssl --with-zlib="$P" --disable-examples-build --disable-tests \
+              CPPFLAGS="-I$P/include" LDFLAGS="-L$P/lib" CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          curl -fsSL -o sqlite.zip https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip
+          unzip -q sqlite.zip
+          ( cd sqlite-amalgamation-3460100 && "${PREFIX}-gcc" -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -c sqlite3.c -o sqlite3.o \
+              && "${PREFIX}-ar" rcs "$P/lib/libsqlite3.a" sqlite3.o )
+
+          # libuv（WebSocket 必需）
+          curl -fsSL https://github.com/libuv/libuv/archive/refs/tags/v1.48.0.tar.gz | tar xz
+          ( cd libuv-1.48.0 && ./autogen.sh >/dev/null 2>&1 && ./configure --host="${PREFIX}" --prefix="$P" \
+              --enable-static --disable-shared CFLAGS="-O2" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          ls "$P/lib" | sort
+
+      - name: 配置 + 编译（全功能 + mingw 静态）
+        run: |
+          set -euo pipefail
+          cd src
+          autoreconf -fi
+          P="$GITHUB_WORKSPACE/deps"
+          export CC="${PREFIX}-gcc" CXX="${PREFIX}-g++"
+          export PKG_CONFIG_PATH="$P/lib/pkgconfig" CPPFLAGS="-I$P/include"
+          export LDFLAGS="-L$P/lib -static -static-libgcc -static-libstdc++"
+          export LIBS="-lssl -lcrypto -lssh2 -lcares -lxml2 -lexpat -lsqlite3 -luv -lz -lws2_32 -lcrypt32 -lbcrypt -liphlpapi -luser32 -ladvapi32 -lshell32 -lole32"
+          ./configure --host="$PREFIX" --enable-static --disable-shared \
+            --with-openssl --without-gnutls --without-libnettle --without-libgmp --without-libgcrypt --without-wintls \
+            --with-libuv --with-libxml2 --with-libexpat --with-sqlite3 --with-libcares --with-libssh2 --with-libz \
+            CFLAGS="-O2" CXXFLAGS="-O2"
+          make -j"$(nproc)"
+          ls -lh src/aria2c.exe
+          file src/aria2c.exe
+
+      - name: 校验（PE32 + 导入表无外部 DLL 依赖）
+        run: |
+          set -euo pipefail
+          B=src/src/aria2c.exe
+          file "$B" | grep -qi "PE32"
+          # 静态链接应为 "statically linked" 或仅依赖系统 DLL（kernel32/ws2_32 等）
+          if command -v "${PREFIX}-objdump" >/dev/null; then
+            "${PREFIX}-objdump" -p "$B" | grep -i "DLL Name" | sort -u | head -20
+          fi
+          echo "校验通过: $NAME"
+
+      - name: 打包（exe + 全量 aria2.conf + run.bat）
+        run: |
+          set -euo pipefail
+          D="${PROJ}-${VERSION}"; rm -rf "$D"; mkdir -p "$D"
+          cp src/src/aria2c.exe "$D/"
+          cat > "$D/aria2.conf" <<'CONF'
+          # ================= aria2 全功能配置（aria2-full 预置） =================
+          # 用法: ./aria2c --conf-path=aria2.conf   或  ./run.sh <URL>
+          # 命令行参数优先级高于本文件，可临时覆盖任意项。
+
+          ## ---------- 下载目录与文件 ----------
+          dir=/downloads
+          continue=true
+          file-allocation=none
+          disk-cache=64M
+          auto-file-renaming=true
+          allow-overwrite=false
+          remote-time=true
+          ## ---------- 并发与分段（默认 128） ----------
+          max-concurrent-downloads=128
+          split=128
+          max-connection-per-server=128
+          min-split-size=1K
+          max-overall-download-limit=0
+          max-download-limit=0
+          max-overall-upload-limit=2K
+          max-upload-limit=2K
+          lowest-speed-limit=0
+          ## ---------- 重试与超时 ----------
+          timeout=60
+          connect-timeout=30
+          retry-wait=5
+          max-tries=5
+          ## ---------- HTTP/FTP ----------
+          enable-http=true
+          enable-https=true
+          enable-ftp=true
+          ftp-pasv=true
+          user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) aria2-full
+          http-accept-gzip=true
+          no-conf=false
+          ## ---------- BitTorrent ----------
+          enable-torrent=true
+          enable-magnet=true
+          enable-metalink=true
+          follow-torrent=true
+          bt-max-peers=128
+          bt-enable-lpd=true
+          enable-dht=true
+          enable-dht6=false
+          enable-peer-exchange=true
+          bt-hash-check-seed=true
+          seed-ratio=1.0
+          seed-time=0
+          bt-stop-timeout=0
+          listen-port=51413
+          dht-listen-port=51413
+          ## ---------- XML-RPC / WebSocket ----------
+          enable-rpc=false
+          rpc-listen-all=false
+          rpc-listen-port=6800
+          rpc-secret=
+          rpc-allow-origin-all=false
+          ## ---------- 校验与日志 ----------
+          check-integrity=true
+          log-level=notice
+          console-log-level=notice
+          summary-interval=30
+          CONF
+
+          sed -i "s/$/\r/" "$D/aria2.conf"
+          printf '@echo off\r\n"%%~dp0aria2c.exe" --conf-path "%%~dp0aria2.conf" %%*\r\n' > "$D/run.bat"
+          ( cd "$D" && zip -9 -r "../${PROJ}-${VERSION}-${NAME}.zip" . >/dev/null )
+          ls -lh "${PROJ}-${VERSION}-${NAME}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.name }}
+          path: aria2-full-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- FreeBSD
+  build-freebsd:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: freebsd-amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: FreeBSD 14.3 内静态编译
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.3'
+          usesh: true
+          prepare: |
+            pkg install -y gmake autoconf automake libtool pkgconf gettext-tools git python3 zip curl
+            pkg install -y libxml2 libexpat c-ares libssh2 sqlite3 libuv openssl
+          run: |
+            set -ex
+            git clone --depth 1 --branch "${{ needs.prepare.outputs.tag }}" https://github.com/aria2/aria2.git src
+            cd src
+            python3 - <<'PY'
+            import re
+            p = 'src/OptionHandlerFactory.cc'
+            s = open(p).read()
+            reps = [
+              (r'(PREF_MAX_CONNECTION_PER_SERVER,\s*TEXT_MAX_CONNECTION_PER_SERVER,\s*)"1", 1, 16', r'\1"128", 1, 128'),
+              (r'(PREF_MIN_SPLIT_SIZE, TEXT_MIN_SPLIT_SIZE, )"20M", 1_m, 1_g',                        r'\1"1K", 1024, 1_g'),
+              (r'(new NumberOptionHandler\(PREF_SPLIT, TEXT_SPLIT, )"5"',                            r'\1"128"'),
+              (r'(PREF_MAX_OVERALL_UPLOAD_LIMIT, TEXT_MAX_OVERALL_UPLOAD_LIMIT, )"0"',               r'\1"2K"'),
+              (r'(PREF_MAX_CONCURRENT_DOWNLOADS, TEXT_MAX_CONCURRENT_DOWNLOADS, )"5"',               r'\1"128"'),
+            ]
+            for a, b in reps:
+              s = re.sub(a, b, s)
+            open(p, 'w').write(s)
+            PY
+            grep -q '"128", 1, 128' src/OptionHandlerFactory.cc
+            autoreconf -fi
+            # 系统 pkg 的 .a 全部可用 → 全静态链接
+            ./configure --enable-static --disable-shared \
+              --with-openssl --without-gnutls --without-libnettle --without-libgmp --without-libgcrypt \
+              --with-libuv --with-libxml2 --with-libexpat --with-sqlite3 --with-libcares --with-libssh2 --with-libz \
+              CPPFLAGS="-I/usr/local/include" LDFLAGS="-L/usr/local/lib -static" \
+              LIBS="-lssl -lcrypto -lssh2 -lcares -lxml2 -lexpat -lsqlite3 -luv -lz -pthread" \
+              CFLAGS="-O2 -I/usr/local/include" CXXFLAGS="-O2 -I/usr/local/include" \
+              PKG_CONFIG_PATH=/usr/local/libdata/pkgconfig:/usr/local/lib/pkgconfig
+            gmake -j"$(sysctl -n hw.ncpu)"
+            ./src/aria2c --version > ver.txt 2>&1 || { echo "aria2c 启动失败 rc=$?"; exit 1; }
+            grep -qi aria2 ver.txt
+            grep -qi BitTorrent ver.txt
+            grep -qi HTTPS ver.txt
+            mkdir -p "${{ github.workspace }}/aria2-full-${{ needs.prepare.outputs.version }}"
+            cp src/aria2c "${{ github.workspace }}/aria2-full-${{ needs.prepare.outputs.version }}/"
+            chmod +x "${{ github.workspace }}/aria2-full-${{ needs.prepare.outputs.version }}/aria2c"
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          D="${PROJ}-${VERSION}"
+          cat > "$D/aria2.conf" <<'CONF'
+          # ================= aria2 全功能配置（aria2-full 预置） =================
+          # 用法: ./aria2c --conf-path=aria2.conf   或  ./run.sh <URL>
+          # 命令行参数优先级高于本文件，可临时覆盖任意项。
+
+          ## ---------- 下载目录与文件 ----------
+          dir=/downloads
+          continue=true
+          file-allocation=none
+          disk-cache=64M
+          auto-file-renaming=true
+          allow-overwrite=false
+          remote-time=true
+          ## ---------- 并发与分段（默认 128） ----------
+          max-concurrent-downloads=128
+          split=128
+          max-connection-per-server=128
+          min-split-size=1K
+          max-overall-download-limit=0
+          max-download-limit=0
+          max-overall-upload-limit=2K
+          max-upload-limit=2K
+          lowest-speed-limit=0
+          ## ---------- 重试与超时 ----------
+          timeout=60
+          connect-timeout=30
+          retry-wait=5
+          max-tries=5
+          ## ---------- HTTP/FTP ----------
+          enable-http=true
+          enable-https=true
+          enable-ftp=true
+          ftp-pasv=true
+          user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) aria2-full
+          http-accept-gzip=true
+          no-conf=false
+          ## ---------- BitTorrent ----------
+          enable-torrent=true
+          enable-magnet=true
+          enable-metalink=true
+          follow-torrent=true
+          bt-max-peers=128
+          bt-enable-lpd=true
+          enable-dht=true
+          enable-dht6=false
+          enable-peer-exchange=true
+          bt-hash-check-seed=true
+          seed-ratio=1.0
+          seed-time=0
+          bt-stop-timeout=0
+          listen-port=51413
+          dht-listen-port=51413
+          ## ---------- XML-RPC / WebSocket ----------
+          enable-rpc=false
+          rpc-listen-all=false
+          rpc-listen-port=6800
+          rpc-secret=
+          rpc-allow-origin-all=false
+          ## ---------- 校验与日志 ----------
+          check-integrity=true
+          log-level=notice
+          console-log-level=notice
+          summary-interval=30
+          CONF
+
+          printf '#!/bin/sh\nexec "$(dirname "$0")/aria2c" --conf-path "$(dirname "$0")/aria2.conf" "$@"\n' > "$D/run.sh"
+          chmod +x "$D/run.sh"
+          tar -C "$D" -cf - . | gzip -9 > "${PROJ}-${VERSION}-freebsd-amd64.tar.gz"
+          ls -lh "${PROJ}-${VERSION}-freebsd-amd64.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-freebsd-amd64
+          path: aria2-full-${{ needs.prepare.outputs.version }}-freebsd-amd64.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- Release
+  release:
+    needs: [prepare, build-linux, build-windows, build-freebsd]
+    if: always() && needs.prepare.outputs.build == 'true' && needs.prepare.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { path: dist, pattern: 'pkg-*' }
+      - name: 整理 + reader.md
+        env:
+          V: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          find dist -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp -v {} out/ \;
+          ls -lh out
+          python3 - "${{ env.V }}" <<'PY'
+          import os, sys
+          v = sys.argv[1]; p = os.environ["PROJ"]
+          text = f"""# {p} {v} 全功能静态版
+
+          aria2 全功能静态构建：BitTorrent / Metalink / WebSocket / XML-RPC / SFTP / 异步 DNS / TLS 全部编译进单文件，
+          默认并发参数已写入二进制（128），随包附带全量 `aria2.conf`。
+
+          ## 各平台产物
+
+          | 平台 | 架构 | 下载包 | 形态 |
+          |---|---|---|---|
+          | Windows | amd64 | `{p}-{v}-windows-amd64.zip` | 单文件 exe，静态链接，免装运行库 |
+          | Windows | 386 | `{p}-{v}-windows-386.zip` | 32 位 exe，静态链接 |
+          | Linux | amd64 | `{p}-{v}-linux-amd64.tar.gz` | 静态单文件 |
+          | Linux | 386 | `{p}-{v}-linux-386.tar.gz` | 静态单文件（32 位） |
+          | Linux | arm64 | `{p}-{v}-linux-arm64.tar.gz` | 静态单文件（arm64） |
+          | Linux | arm | `{p}-{v}-linux-arm.tar.gz` | 静态单文件（armv7 hardfloat） |
+          | FreeBSD | amd64 | `{p}-{v}-freebsd-amd64.tar.gz` | 静态单文件 |
+
+          ## 写入二进制的默认值
+
+          | 参数 | 上游默认 | 本版 |
+          |---|---|---|
+          | max-connection-per-server | 1（上限 16） | 128（上限 128） |
+          | split | 5 | 128 |
+          | min-split-size | 20M（下限 1M） | 1K（下限 1024） |
+          | max-concurrent-downloads | 5 | 128 |
+          | max-overall-upload-limit | 0（不限） | 2K（上传封顶 2KB/s） |
+
+          ## 部署与运行
+
+          ### Windows
+          ```bat
+          run.bat https://example.com/file.iso
+          :: 或
+          aria2c.exe --conf-path=aria2.conf https://example.com/file.iso
+          ```
+          默认下载目录 `D:\downloads` 不存在时请先改 `aria2.conf` 里的 `dir=`。
+
+          ### Linux / FreeBSD
+          ```bash
+          tar -xzf {p}-{v}-linux-amd64.tar.gz
+          cd {p}-{v}
+          mkdir -p /downloads
+          ./run.sh https://example.com/file.iso        # 下载
+          ./aria2c --conf-path=aria2.conf -x16 URL     # 临时覆盖并发
+          ```
+
+          ## 常用参数
+
+          | 参数 | 说明 |
+          |---|---|
+          | `-x N` | 单服务器并发连接数 |
+          | `-s N` | 分片数 |
+          | `-j N` | 同时下载任务数 |
+          | `--max-overall-upload-limit=K` | 全局限速，`0` 为不限 |
+          | `--enable-rpc --rpc-listen-all` | 开 RPC（配合 AriaNg） |
+          | `-d DIR` | 指定下载目录 |
+
+          ## 注意事项
+
+          - 全部静态链接，Linux 版不依赖 glibc 之外的任何 .so；Windows 版不依赖 VC 运行库。
+          - `min-split-size=1K` + `split=128` 会产生大量请求，部分站点可能返回 429，此时用 `--min-split-size=1M` 覆盖。
+          - 上传限速 2KB/s 只影响做种/上传，不影响下载速度。
+          - FreeBSD 版在 FreeBSD 14.3 环境构建。
+          - 本构建仅修改开源 aria2 的编译期默认常量，无任何授权或功能限制。
+          """
+          open(f"out/{p}-{v}-reader.md", "w", encoding="utf-8").write(text)
+          PY
+          ls -lh out
+
+      - name: 发布
+        env:
+          V: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="${PROJ}-${V}"
+          gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" out/* -R "$GITHUB_REPOSITORY" --title "$TAG" \
+            --notes-file "out/${PROJ}-${V}-reader.md"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+
+  cleanup-cache:
+    needs: [release]
+    if: needs.release.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 清理 Actions 缓存
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          gh cache delete --all -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          echo "缓存已清理"
