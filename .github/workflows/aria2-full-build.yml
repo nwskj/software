@@ -162,7 +162,7 @@ jobs:
           (
             cd openssl-3.0.16
             OPTS="--prefix=$P --libdir=lib no-shared no-tests no-async"
-            if [ -n "$PRE" ]; then
+            if [ -n "$PRE" ] && [ "$NAME" != "linux-386" ]; then
               env -u CC -u CXX -u AR -u RANLIB perl ./Configure "$SSL_TGT" --cross-compile-prefix="$PRE" $OPTS
             else
               env -u CC -u CXX -u AR -u RANLIB perl ./Configure "$SSL_TGT" $OPTS $([ "$NAME" = linux-386 ] && echo "-m32")
@@ -196,7 +196,9 @@ jobs:
           curl -fsSL -o sqlite.zip https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip
           unzip -q sqlite.zip
           ( cd sqlite-amalgamation-3460100 && "$CCB" -O2 -fPIC -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -c sqlite3.c -o sqlite3.o \
-              && ar rcs "$P/lib/libsqlite3.a" sqlite3.o )
+              && ar rcs "$P/lib/libsqlite3.a" sqlite3.o \
+              && cp sqlite3.h "$P/include/" \
+              && printf 'prefix=%s\nName: sqlite3\nDescription: SQLite\nVersion: 3.46.1\nLibs: -L%s/lib -lsqlite3\nCflags: -I%s/include\n' "$P" "$P" "$P" > "$P/lib/pkgconfig/sqlite3.pc" )
 
           # libuv（WebSocket / XML-RPC 事件循环必需）
           curl -fsSL https://github.com/libuv/libuv/archive/refs/tags/v1.48.0.tar.gz | tar xz
@@ -418,7 +420,9 @@ jobs:
           curl -fsSL -o sqlite.zip https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip
           unzip -q sqlite.zip
           ( cd sqlite-amalgamation-3460100 && "${PREFIX}-gcc" -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -c sqlite3.c -o sqlite3.o \
-              && "${PREFIX}-ar" rcs "$P/lib/libsqlite3.a" sqlite3.o )
+              && "${PREFIX}-ar" rcs "$P/lib/libsqlite3.a" sqlite3.o \
+              && cp sqlite3.h "$P/include/" \
+              && printf 'prefix=%s\nName: sqlite3\nDescription: SQLite\nVersion: 3.46.1\nLibs: -L%s/lib -lsqlite3\nCflags: -I%s/include\n' "$P" "$P" "$P" > "$P/lib/pkgconfig/sqlite3.pc" )
 
           # libuv（WebSocket 必需）
           curl -fsSL https://github.com/libuv/libuv/archive/refs/tags/v1.48.0.tar.gz | tar xz
@@ -589,7 +593,6 @@ jobs:
               --with-openssl --without-gnutls --without-libnettle --without-libgmp --without-libgcrypt \
               --with-libuv --with-libxml2 --with-libexpat --with-sqlite3 --with-libcares --with-libssh2 --with-libz \
               CPPFLAGS="-I/tmp/ssl-out/include -I/usr/local/include" LDFLAGS="-L/tmp/ssl-out/lib -L/usr/local/lib -static" \
-              LIBS="-lssl -lcrypto -lssh2 -lcares -lxml2 -lexpat -lsqlite3 -luv -lz -pthread" \
               CFLAGS="-O2 -I/usr/local/include" CXXFLAGS="-O2 -I/usr/local/include" \
               PKG_CONFIG_PATH=/tmp/ssl-out/lib/pkgconfig:/usr/local/libdata/pkgconfig:/usr/local/lib/pkgconfig
             gmake -j"$(sysctl -n hw.ncpu)"
