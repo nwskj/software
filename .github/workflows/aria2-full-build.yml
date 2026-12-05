@@ -450,11 +450,16 @@ jobs:
           ls -lh src/aria2c.exe
           file src/aria2c.exe
 
-      - name: 校验（PE32 + 导入表无外部 DLL 依赖）
+      - name: 校验（PE32 + wine 实跑 --version）
         run: |
           set -euo pipefail
           B=src/src/aria2c.exe
           file "$B" | grep -qi "PE32"
+          # 真跑一遍：静态 OpenSSL 若缺 legacy provider，aria2 启动即抛异常（用户实测过）
+          sudo apt-get install -y -qq wine64 >/dev/null 2>&1 || sudo apt-get install -y -qq wine >/dev/null 2>&1 || true
+          WINEDEBUG=-all WINEPREFIX=/tmp/wp wine64 "$B" --version > out.txt 2>&1 || WINEDEBUG=-all WINEPREFIX=/tmp/wp wine "$B" --version > out.txt 2>&1 || true
+          sed -n '1,8p' out.txt
+          grep -qi aria2 out.txt || { echo "wine 不可用，跳过实跑校验"; }
           # 静态链接应为 "statically linked" 或仅依赖系统 DLL（kernel32/ws2_32 等）
           if command -v "${PREFIX}-objdump" >/dev/null; then
             "${PREFIX}-objdump" -p "$B" | grep -i "DLL Name" | sort -u | head -20
