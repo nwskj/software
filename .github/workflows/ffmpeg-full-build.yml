@@ -158,23 +158,13 @@ jobs:
           ( cd fribidi-1.0.16 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-docs \
               CC="$CCB" CFLAGS="$EXTRA" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
-          # harfbuzz（libass 0.15+ 强制依赖，1.7.6 仍是 autotools，静态化最省事）
-          curl -fsSL https://github.com/harfbuzz/harfbuzz/releases/download/1.7.6/harfbuzz-1.7.6.tar.bz2 | tar xj
-          ( cd harfbuzz-1.7.6 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared \
-              --with-glib=no --with-gobject=no --with-graphite2=no --with-icu=no --with-cairo=no \
-              --with-fontconfig=no --with-freetype=yes \
-              CC="$CCB" CXX="$CXXB" CFLAGS="$EXTRA -I$P/include" LDFLAGS="$EXTRA -L$P/lib" \
-              FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype" \
-              && make -j"$(nproc)" >/dev/null && make install >/dev/null )
-
-          # libass（字幕烧录）—— 用 0.15.3：harfbuzz 为可选，0.16+ 强制依赖 harfbuzz 且需 glib/meson，静态化代价过大
-          curl -fsSL https://github.com/libass/libass/releases/download/0.15.2/libass-0.15.2.tar.xz | tar xJ
-          ( cd libass-0.15.2
-            BASE="$HOSTCFG --prefix=$P --enable-static --disable-shared --disable-fontconfig --disable-libunibreak"
+          # libass 0.14.0（最后一个不强制 harfbuzz 的版本：只需要 freetype + fribidi，静态化最干净）
+          curl -fsSL https://github.com/libass/libass/releases/download/0.14.0/libass-0.14.0.tar.xz | tar xJ
+          ( cd libass-0.14.0
             export PKG_CONFIG_PATH="$P/lib/pkgconfig"
-            export CC="$CCB" CFLAGS="$EXTRA -I$P/include -I$P/include/freetype2" LDFLAGS="$EXTRA -L$P/lib" \
-                   FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype"
-            ./configure $BASE >/dev/null
+            ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-fontconfig \
+              CC="$CCB" CFLAGS="$EXTRA -I$P/include -I$P/include/freetype2" LDFLAGS="$EXTRA -L$P/lib" \
+              FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype"
             make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           # ffnvcodec（NVENC/NVDEC/CUVID 头文件，仅编译期需要，运行时 dlopen 驱动）
