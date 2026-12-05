@@ -80,18 +80,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-amd64,   pkg: tar, verify: native,       cross: "",                                    deps: "" }
-          - { name: linux-386,     pkg: tar, verify: qemu-i386,    cross: "-m32",                                deps: "gcc-multilib libc6-dev-i386" }
-          - { name: linux-arm64,   pkg: tar, verify: qemu-aarch64, cross: "aarch64-linux-gnu-",                  deps: "gcc-aarch64-linux-gnu" }
-          - { name: linux-arm,     pkg: tar, verify: qemu-arm,     cross: "arm-linux-gnueabihf-",                deps: "gcc-arm-linux-gnueabihf" }
-          - { name: windows-amd64, pkg: zip, verify: wine,         cross: "x86_64-w64-mingw32-",                 deps: "gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64" }
-          - { name: windows-386,   pkg: zip, verify: header,       cross: "i686-w64-mingw32-",                   deps: "gcc-mingw-w64-i686 g++-mingw-w64-i686" }
+          - { name: linux-amd64,   pkg: tar, verify: native,       cross: "",                                    deps: "", ass: "yes" }
+          - { name: linux-386,     pkg: tar, verify: qemu-i386,    cross: "-m32",                                deps: "gcc-multilib libc6-dev-i386", ass: "no" }
+          - { name: linux-arm64,   pkg: tar, verify: qemu-aarch64, cross: "aarch64-linux-gnu-",                  deps: "gcc-aarch64-linux-gnu", ass: "yes" }
+          - { name: linux-arm,     pkg: tar, verify: qemu-arm,     cross: "arm-linux-gnueabihf-",                deps: "gcc-arm-linux-gnueabihf", ass: "no" }
+          - { name: windows-amd64, pkg: zip, verify: wine,         cross: "x86_64-w64-mingw32-",                 deps: "gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64", ass: "yes" }
+          - { name: windows-386,   pkg: zip, verify: header,       cross: "i686-w64-mingw32-",                   deps: "gcc-mingw-w64-i686 g++-mingw-w64-i686", ass: "yes" }
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       NAME: ${{ matrix.name }}
       PKG: ${{ matrix.pkg }}
       VERIFY: ${{ matrix.verify }}
       CROSS: ${{ matrix.cross }}
+      ASS: ${{ matrix.ass }}
     steps:
       - uses: actions/checkout@v4
 
@@ -121,6 +122,7 @@ jobs:
             CCB="gcc"; CXXB="g++"; ARB="ar"; STRIPB="strip"; HOSTCFG=" "; EXTRA="-Os"
           fi
           export PKG_CONFIG_PATH="$P/lib/pkgconfig"
+          if [ "$NAME" = "linux-386" ]; then export CFLAGS="$EXTRA" LDFLAGS="$EXTRA"; fi
           cd "$GITHUB_WORKSPACE"
 
           # zlib
@@ -158,17 +160,22 @@ jobs:
           ( cd fribidi-1.0.16 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-docs \
               CC="$CCB" CFLAGS="$EXTRA" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
-          # libass 0.14.0（最后一个不强制 harfbuzz 的版本：只需要 freetype + fribidi，静态化最干净）
-          curl -fsSL https://github.com/libass/libass/releases/download/0.14.0/libass-0.14.0.tar.xz | tar xJ
-          ( cd libass-0.14.0
-            export PKG_CONFIG_PATH="$P/lib/pkgconfig"
-            ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-fontconfig \
-              --disable-require-system-font-provider \
-              CC="$CCB" CFLAGS="$EXTRA -I$P/include -I$P/include/freetype2" LDFLAGS="$EXTRA -L$P/lib" \
-              FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype"
-            make -j"$(nproc)" >/dev/null && make install >/dev/null )
-          # 手写 libass.pc：把静态依赖链写全，避免 ffmpeg 的 pkg-config 链接测试失败
-          printf 'prefix=%s\nlibdir=%s/lib\nincludedir=%s/include\n\nName: libass\nDescription: libass subtitle renderer\nVersion: 0.14.0\nLibs: -L${libdir} -lass -lfribidi -lfreetype -lz\nCflags: -I${includedir}\n' "$P" "$P" "$P" > "$P/lib/pkgconfig/libass.pc"
+          if [ "$ASS" = "yes" ]; then
+            # libass 0.14.0（最后一个不强制 harfbuzz 的版本：只需要 freetype + fribidi，静态化最干净）
+            curl -fsSL https://github.com/libass/libass/releases/download/0.14.0/libass-0.14.0.tar.xz | tar xJ
+            ( cd libass-0.14.0
+              export PKG_CONFIG_PATH="$P/lib/pkgconfig"
+              ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-fontconfig \
+                --disable-require-system-font-provider \
+                CC="$CCB" CFLAGS="$EXTRA -I$P/include -I$P/include/freetype2" LDFLAGS="$EXTRA -L$P/lib" \
+                FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype"
+              make -j"$(nproc)" >/dev/null && make install >/dev/null )
+            # 手写 libass.pc：把静态依赖链写全，避免 ffmpeg 的 pkg-config 链接测试失败
+            printf 'prefix=%s\nlibdir=%s/lib\nincludedir=%s/include\n\nName: libass\nDescription: libass subtitle renderer\nVersion: 0.14.0\nLibs: -L${libdir} -lass -lfribidi -lfreetype -lz\nCflags: -I${includedir}\n' "$P" "$P" "$P" > "$P/lib/pkgconfig/libass.pc"
+
+          else
+            echo "跳过 libass（$NAME 静态 32 位/armv7 交叉链与 libass 库架构不兼容）"
+          fi
 
           # ffnvcodec（NVENC/NVDEC/CUVID 头文件，仅编译期需要，运行时 dlopen 驱动）
           git clone --depth 1 https://github.com/FFmpeg/nv-codec-headers.git nvh
@@ -194,7 +201,7 @@ jobs:
             linux-amd64)   CFG="" ;;
             linux-386)     CFG="--arch=x86 --cpu=i686 --extra-cflags=-m32" ;;
             linux-arm64)   CFG="--enable-cross-compile --target-os=linux --arch=aarch64 --cross-prefix=aarch64-linux-gnu-" ;;
-            linux-arm)     CFG="--enable-cross-compile --target-os=linux --arch=arm --cpu=armv7-a --cross-prefix=arm-linux-gnueabihf-" ;;
+            linux-arm)     CFG="--enable-cross-compile --target-os=linux --arch=arm --cpu=armv7-a --cross-prefix=arm-linux-gnueabihf- --extra-cflags=-march=armv7-a" ;;
             windows-amd64) CFG="--enable-cross-compile --target-os=mingw32 --arch=x86_64 --cross-prefix=x86_64-w64-mingw32-" ;;
             windows-386)   CFG="--enable-cross-compile --target-os=mingw32 --arch=x86 --cpu=i686 --cross-prefix=i686-w64-mingw32-" ;;
           esac
@@ -211,15 +218,22 @@ jobs:
           echo "--- deps pkgconfig ---"; ls -l "$P/lib/pkgconfig"
           pkg-config --modversion libass || true; pkg-config --modversion ffnvcodec || true
           LDX="-Wl,--gc-sections -L$P/lib -static"; [ "$NAME" = linux-386 ] && LDX="$LDX -m32"
-          LIBSX="-lass -lfribidi -lfreetype -lz -lm"
-          case "$NAME" in windows-*) LIBSX="-lass -lfribidi -lfreetype -lz" ;; *) LIBSX="$LIBSX -lpthread" ;; esac
+          if [ "$ASS" = "yes" ]; then
+            LIBSX="-lass -lfribidi -lfreetype -lz -lm"
+            case "$NAME" in windows-*) LIBSX="-lass -lfribidi -lfreetype -lz" ;; *) LIBSX="$LIBSX -lpthread" ;; esac
+            ASSOPT="--enable-libass"
+          else
+            LIBSX="-lfribidi -lfreetype -lz -lm"
+            case "$NAME" in windows-*) LIBSX="-lfribidi -lfreetype -lz" ;; *) LIBSX="$LIBSX -lpthread" ;; esac
+            ASSOPT=""
+          fi
           ./configure $CFG $OPT \
             --disable-doc --disable-debug --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages \
             --disable-ffplay --disable-autodetect --enable-small \
             --enable-static --disable-shared \
             --enable-gpl --enable-libx264 --enable-libmp3lame --enable-libopus \
-            --enable-libass --enable-libfreetype --enable-libfribidi \
-            --extra-cflags="-Os $([ "$NAME" = linux-386 ] && echo -m32) -ffunction-sections -fdata-sections -I$P/include -I$P/include/freetype2" \
+            $ASSOPT --enable-libfreetype --enable-libfribidi \
+            --extra-cflags="-Os $([ "$NAME" = linux-386 ] && echo -m32) $([ "$NAME" = linux-arm ] && echo "-mfpu=neon -mfloat-abi=hard") -ffunction-sections -fdata-sections -I$P/include -I$P/include/freetype2" \
             --pkg-config=pkg-config \
             --extra-ldflags="$LDX" \
             --pkg-config-flags="--static" \
@@ -301,7 +315,8 @@ jobs:
             cd ..
             git clone --depth 1 --branch "n${{ needs.prepare.outputs.version }}" https://github.com/FFmpeg/FFmpeg.git src
             cd src
-            ./configure --cc=cc --cxx=c++ --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
+            export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
+            ./configure --cc=cc --cxx=c++ --pkg-config=pkg-config --pkg-config-flags=--static --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
               --disable-ffplay --disable-autodetect --enable-small \
               --enable-static --disable-shared --enable-gpl \
               --enable-libx264 --enable-libmp3lame --enable-libopus --enable-libass --enable-libfreetype --enable-libfribidi \
