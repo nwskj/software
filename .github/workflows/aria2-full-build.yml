@@ -163,9 +163,9 @@ jobs:
             cd openssl-3.0.16
             OPTS="--prefix=$P --libdir=lib no-shared no-tests no-async"
             if [ -n "$PRE" ]; then
-              perl ./Configure "$SSL_TGT" --cross-compile-prefix="$PRE" $OPTS
+              env -u CC -u CXX -u AR -u RANLIB perl ./Configure "$SSL_TGT" --cross-compile-prefix="$PRE" $OPTS
             else
-              perl ./Configure "$SSL_TGT" $OPTS $([ "$NAME" = linux-386 ] && echo "-m32")
+              env -u CC -u CXX -u AR -u RANLIB perl ./Configure "$SSL_TGT" $OPTS $([ "$NAME" = linux-386 ] && echo "-m32")
             fi
             make -j"$(nproc)" build_sw >/dev/null
             make install_sw >/dev/null
@@ -396,7 +396,7 @@ jobs:
 
           curl -fsSL -o ssl.tgz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz
           tar xzf ssl.tgz
-          ( cd openssl-3.0.16 && perl ./Configure "$SSL_TGT" --cross-compile-prefix="${PREFIX}-" --prefix="$P" --libdir=lib no-shared no-tests no-async \
+          ( cd openssl-3.0.16 && env -u CC -u CXX -u AR -u RANLIB perl ./Configure "$SSL_TGT" --cross-compile-prefix="${PREFIX}-" --prefix="$P" --libdir=lib no-shared no-tests no-async \
               && make -j"$(nproc)" build_sw >/dev/null && make install_sw >/dev/null )
 
           curl -fsSL https://github.com/libexpat/libexpat/releases/download/R_2_6_3/expat-2.6.3.tar.gz | tar xz
@@ -556,7 +556,7 @@ jobs:
           usesh: true
           prepare: |
             pkg install -y gmake autoconf automake libtool pkgconf gettext-tools git python3 zip curl
-            pkg install -y libxml2 libexpat c-ares libssh2 sqlite3 libuv openssl
+            pkg install -y libxml2 expat c-ares libssh2 sqlite3 libuv
           run: |
             set -ex
             git clone --depth 1 --branch "${{ needs.prepare.outputs.tag }}" https://github.com/aria2/aria2.git src
@@ -577,15 +577,21 @@ jobs:
             open(p, 'w').write(s)
             PY
             grep -q '"128", 1, 128' src/OptionHandlerFactory.cc
+            # FreeBSD 基础系统不带静态 OpenSSL，这里从源码编一份静态版
+            ( cd /tmp && curl -fsSL -o ssl.tgz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz \
+              && tar xzf ssl.tgz && cd openssl-3.0.16 \
+              && ./Configure BSD-x86_64 --prefix=/tmp/ssl-out --libdir=lib no-shared no-tests no-async \
+              && make -j"$(sysctl -n hw.ncpu)" build_sw >/dev/null && make install_sw >/dev/null )
+            ls /tmp/ssl-out/lib
             autoreconf -fi
             # 系统 pkg 的 .a 全部可用 → 全静态链接
             ./configure --enable-static --disable-shared \
               --with-openssl --without-gnutls --without-libnettle --without-libgmp --without-libgcrypt \
               --with-libuv --with-libxml2 --with-libexpat --with-sqlite3 --with-libcares --with-libssh2 --with-libz \
-              CPPFLAGS="-I/usr/local/include" LDFLAGS="-L/usr/local/lib -static" \
+              CPPFLAGS="-I/tmp/ssl-out/include -I/usr/local/include" LDFLAGS="-L/tmp/ssl-out/lib -L/usr/local/lib -static" \
               LIBS="-lssl -lcrypto -lssh2 -lcares -lxml2 -lexpat -lsqlite3 -luv -lz -pthread" \
               CFLAGS="-O2 -I/usr/local/include" CXXFLAGS="-O2 -I/usr/local/include" \
-              PKG_CONFIG_PATH=/usr/local/libdata/pkgconfig:/usr/local/lib/pkgconfig
+              PKG_CONFIG_PATH=/tmp/ssl-out/lib/pkgconfig:/usr/local/libdata/pkgconfig:/usr/local/lib/pkgconfig
             gmake -j"$(sysctl -n hw.ncpu)"
             ./src/aria2c --version > ver.txt 2>&1 || { echo "aria2c 启动失败 rc=$?"; exit 1; }
             grep -qi aria2 ver.txt
