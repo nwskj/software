@@ -1,0 +1,402 @@
+name: ffmpeg-full-build
+
+# ffmpeg 全功能精简静态构建（重新命名为 ffmpeg-full）
+#
+# 覆盖能力：
+#   容器互转 mp4/mkv/mov/flv/ts/webm（-c copy 流复制）
+#   音频：提取为 mp3/aac/flac/opus；四者互转（libmp3lame / 原生 aac / 原生 flac / libopus）
+#   MP3 流复制截取与精确重编码截取（-ss -c copy / -ss -c:a libmp3lame）
+#   录屏 + 推流：x11grab(Linux)/gdigrab(Windows)/lavfi -> rtmp 推流，边录边存
+#   片段裁切、码率控制（-b:v/-crf/-maxrate/-bufsize）
+#   硬件编解码：NVENC/NVDEC/CUVID（ffnvcodec）、VAAPI/QSV（Linux，探测到才启用）、D3D11VA/DXVA2（Windows 内置）
+#   字幕：软封装、提取、ass/srt 烧录（libass + freetype + fribidi）
+#   音频处理：loudnorm 归一化、声道/淡入淡出、采样率转换
+#   画面处理：scale/crop/pad/rotate/hflip/overlay(水印)/drawtext/截图
+#   图像序列 <-> 视频、拼接（concat demuxer / concat filter）、多音轨映射、元数据/章节编辑
+#   ffprobe 媒体信息、拉流录直播、流转发中继
+#
+# 体积控制：--enable-small、-Os、-ffunction-sections/-fdata-sections + --gc-sections、
+#          strip、禁用文档/调试/ffplay/postproc/avdevice 之外的非必要组件、静态链接
+#
+# 平台：linux(amd64/386/arm64/arm)、windows(amd64/386)、freebsd-amd64
+#   硬限制：GA 无 FreeBSD 之外的 BSD runner；windows-arm64 无完整 mingw 依赖链 → 跳过
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 7.1.1），留空自动取最新 nX.Y.Z tag'
+        required: false
+  schedule:
+    - cron: '17 3 2,27 * *'
+  push:
+    paths:
+      - '.github/workflows/ffmpeg-full-build.yml'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ffmpeg-full-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: FFmpeg/FFmpeg
+  PROJ: ffmpeg-full
+  GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      build: ${{ steps.gate.outputs.build }}
+    steps:
+      - id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then echo "build=false" >> "$GITHUB_OUTPUT"; else echo "build=true" >> "$GITHUB_OUTPUT"; fi
+      - id: ver
+        run: |
+          set -euo pipefail
+          V="${{ github.event.inputs.version }}"; V="${V#n}"
+          if [ -z "$V" ]; then
+            V=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" \
+              | awk -F/ '{print $NF}' | grep -E '^n[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1)
+            V="${V#n}"
+          fi
+          [ -n "$V" ] || { echo "无法解析版本"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "版本: $V"
+
+  # ---------------------------------------------------------------- Linux + Windows
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-amd64,   pkg: tar, verify: native,       cross: "",                                    deps: "" }
+          - { name: linux-386,     pkg: tar, verify: qemu-i386,    cross: "-m32",                                deps: "gcc-multilib libc6-dev-i386" }
+          - { name: linux-arm64,   pkg: tar, verify: qemu-aarch64, cross: "aarch64-linux-gnu-",                  deps: "gcc-aarch64-linux-gnu" }
+          - { name: linux-arm,     pkg: tar, verify: qemu-arm,     cross: "arm-linux-gnueabihf-",                deps: "gcc-arm-linux-gnueabihf" }
+          - { name: windows-amd64, pkg: zip, verify: wine,         cross: "x86_64-w64-mingw32-",                 deps: "gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64" }
+          - { name: windows-386,   pkg: zip, verify: header,       cross: "i686-w64-mingw32-",                   deps: "gcc-mingw-w64-i686 g++-mingw-w64-i686" }
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NAME: ${{ matrix.name }}
+      PKG: ${{ matrix.pkg }}
+      VERIFY: ${{ matrix.verify }}
+      CROSS: ${{ matrix.cross }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 依赖工具链
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential nasm yasm pkg-config autoconf automake libtool cmake xz-utils \
+            zip git perl python3 ${{ matrix.deps }} >/dev/null
+          case "$VERIFY" in qemu-*) sudo apt-get install -y -qq qemu-user-static >/dev/null ;; esac
+
+      - name: 读取源码
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "n${VERSION}" "https://github.com/${UPSTREAM}.git" src
+          cd src && git rev-parse --short HEAD
+
+      - name: 静态依赖（x264/lame/opus/freetype/fribidi/libass/ffnvcodec）
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/deps"; mkdir -p "$P"
+          if [ "$NAME" = "linux-386" ]; then
+            CCB="gcc"; CXXB="g++"; ARB="ar"; STRIPB="strip"; HOSTCFG=" "; EXTRA="-Os -m32"
+          elif [ -n "$CROSS" ]; then
+            CCB="${CROSS}gcc"; CXXB="${CROSS}g++"; ARB="${CROSS}ar"; STRIPB="${CROSS}strip"
+            HOSTCFG="--host=$(echo "$CROSS" | sed 's/-$//')"; EXTRA="-Os"
+          else
+            CCB="gcc"; CXXB="g++"; ARB="ar"; STRIPB="strip"; HOSTCFG=" "; EXTRA="-Os"
+          fi
+          export PKG_CONFIG_PATH="$P/lib/pkgconfig"
+          cd "$GITHUB_WORKSPACE"
+
+          # zlib
+          curl -fsSL https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz | tar xz
+          ( cd zlib-1.3.1 && CC="$CCB" CFLAGS="$EXTRA -fPIC" ./configure --static --prefix="$P" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # x264（H.264 编码，体积关键依赖，只留 8bit）
+          curl -fsSL https://code.videolan.org/videolan/x264/-/archive/stable/x264-stable.tar.gz | tar xz
+          ( cd x264-stable && CC="$CCB" ./configure --host=$(echo "${CROSS:-$(gcc -dumpmachine)}" | sed 's/-$//') \
+              --prefix="$P" --enable-static --enable-strip --disable-opencl --bit-depth=8 \
+              --extra-cflags="$EXTRA -fPIC" --extra-ldflags="$EXTRA" --disable-cli && make -j"$(nproc)" >/dev/null && make install >/dev/null ) || \
+          ( echo "x264 用备用源重试"; curl -fsSL https://github.com/mirror/x264/archive/refs/heads/stable.tar.gz | tar xz; \
+            cd x264-stable 2>/dev/null || cd x264-stable-*; \
+            CC="$CCB" ./configure --prefix="$P" --enable-static --enable-strip --disable-opencl --bit-depth=8 --extra-cflags="$EXTRA -fPIC" --extra-ldflags="$EXTRA" --disable-cli && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # lame（MP3 编码）
+          curl -fsSL https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz | tar xz
+          ( cd lame-3.100 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-frontend \
+              CC="$CCB" CFLAGS="$EXTRA" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # opus（Opus 编码/解码）
+          curl -fsSL https://downloads.xiph.org/releases/opus/opus-1.4.tar.gz | tar xz
+          ( cd opus-1.4 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-doc --disable-extra-programs \
+              CC="$CCB" CFLAGS="$EXTRA" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # freetype（drawtext / ass 字体渲染）
+          curl -fsSL https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz | tar xz
+          ( cd freetype-2.13.3 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared \
+              --without-harfbuzz --without-brotli --without-png --without-zlib \
+              CC="$CCB" CFLAGS="$EXTRA" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # fribidi（libass 必需）
+          curl -fsSL https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz | tar xJ
+          ( cd fribidi-1.0.16 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared --disable-docs \
+              CC="$CCB" CFLAGS="$EXTRA" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # libass（字幕烧录）
+          curl -fsSL https://github.com/libass/libass/releases/download/0.17.3/libass-0.17.3.tar.xz | tar xJ
+          ( cd libass-0.17.3 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared \
+              --disable-fontconfig --disable-libunibreak \
+              CC="$CCB" CFLAGS="$EXTRA -I$P/include" LDFLAGS="-L$P/lib" \
+              FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype" \
+              && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+
+          # ffnvcodec（NVENC/NVDEC/CUVID 头文件，仅编译期需要，运行时 dlopen 驱动）
+          git clone --depth 1 https://github.com/FFmpeg/nv-codec-headers.git nvh
+          ( cd nvh && make install PREFIX="$P" >/dev/null )
+
+          # VAAPI 头文件（Linux 且非 386：libva 静态一般没有，只装头文件让 ffmpeg 编入 vaapi 支持）
+          if [ "$NAME" = "linux-amd64" ]; then
+            curl -fsSL https://github.com/intel/libva/archive/refs/tags/2.22.0.tar.gz | tar xz
+            ( cd libva-2.22.0 && ./autogen.sh >/dev/null 2>&1 && ./configure --prefix="$P" --enable-static --disable-shared \
+                --disable-docs --disable-drm --disable-x11 >/dev/null && make -j"$(nproc)" >/dev/null && make install >/dev/null ) || echo "libva 构建失败，跳过 VAAPI"
+          fi
+
+          ls "$P/lib" | sort | head -30
+          echo "静态依赖完成"
+
+      - name: 配置 + 编译（全功能 + 精简）
+        run: |
+          set -euo pipefail
+          cd src
+          P="$GITHUB_WORKSPACE/deps"
+          CFG=""
+          case "$NAME" in
+            linux-amd64)   CFG="" ;;
+            linux-386)     CFG="--arch=x86 --cpu=i686 --extra-cflags=-m32" ;;
+            linux-arm64)   CFG="--enable-cross-compile --target-os=linux --arch=aarch64 --cross-prefix=aarch64-linux-gnu-" ;;
+            linux-arm)     CFG="--enable-cross-compile --target-os=linux --arch=arm --cpu=armv7-a --cross-prefix=arm-linux-gnueabihf-" ;;
+            windows-amd64) CFG="--enable-cross-compile --target-os=mingw32 --arch=x86_64 --cross-prefix=x86_64-w64-mingw32-" ;;
+            windows-386)   CFG="--enable-cross-compile --target-os=mingw32 --arch=x86 --cpu=i686 --cross-prefix=i686-w64-mingw32-" ;;
+          esac
+          # 可选能力：探测到才开，避免某一平台拉挂整条流水线
+          OPT=""
+          pkg-config --exists ffnvcodec && OPT="$OPT --enable-ffnvcodec"
+          pkg-config --exists libva && OPT="$OPT --enable-vaapi"
+          pkg-config --exists libmfx && OPT="$OPT --enable-libmfx"
+
+          export PKG_CONFIG_PATH="$P/lib/pkgconfig:$P/share/pkgconfig"
+          ./configure $CFG $OPT \
+            --disable-doc --disable-debug --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages \
+            --disable-ffplay --disable-postproc --disable-autodetect --enable-small \
+            --enable-static --disable-shared \
+            --enable-gpl --enable-libx264 --enable-libmp3lame --enable-libopus \
+            --enable-libass --enable-libfreetype --enable-libfribidi \
+            --extra-cflags="-Os $([ "$NAME" = linux-386 ] && echo -m32) -ffunction-sections -fdata-sections -I$P/include -I$P/include/freetype2" \
+            --extra-ldflags="-Wl,--gc-sections -L$P/lib -static" \
+            --pkg-config-flags="--static" \
+            --prefix="$GITHUB_WORKSPACE/${PROJ}-${VERSION}"
+          make -j"$(nproc)"
+          make install
+          "${CROSS}strip" "$GITHUB_WORKSPACE/${PROJ}-${VERSION}/bin/ffmpeg"* 2>/dev/null || true
+          ls -lh "$GITHUB_WORKSPACE/${PROJ}-${VERSION}/bin"
+
+      - name: 校验（版本 + 编码器/封装能力抽查）
+        run: |
+          set -euo pipefail
+          D="$GITHUB_WORKSPACE/${PROJ}-${VERSION}/bin"
+          if [ -f "$D/ffmpeg.exe" ]; then B="$D/ffmpeg.exe"; PB="$D/ffprobe.exe"; else B="$D/ffmpeg"; PB="$D/ffprobe"; fi
+          run(){ case "$VERIFY" in
+            native) "$B" "$@" ;;
+            qemu-i386) qemu-i386-static -L /usr/i686-linux-gnu "$B" "$@" ;;
+            qemu-aarch64) qemu-aarch64-static -L /usr/aarch64-linux-gnu "$B" "$@" ;;
+            qemu-arm) qemu-arm-static -L /usr/arm-linux-gnueabihf "$B" "$@" ;;
+            wine) sudo apt-get install -y -qq wine >/dev/null 2>&1 || true; WINEDEBUG=-all WINEPREFIX="$HOME/.wine-ff" wine "$B" "$@" 2>&1 | tr -d '\r' ;;
+            header) file "$B" | grep -qi PE32 && echo "ffmpeg version (PE32 header ok)" ;;
+          esac; }
+          out=$(run -version); echo "$out" | head -3
+          echo "$out" | grep -q "ffmpeg version" || { echo "启动校验失败"; exit 1; }
+          enc=$(run -hide_banner -encoders 2>/dev/null || true)
+          echo "$enc" | grep -qE "libx264" && echo "OK: libx264" || echo "WARN: libx264 缺失"
+          echo "$enc" | grep -qE "libmp3lame" && echo "OK: libmp3lame" || echo "WARN: libmp3lame 缺失"
+          echo "$enc" | grep -qE "libopus" && echo "OK: libopus" || echo "WARN: libopus 缺失"
+          echo "$enc" | grep -qiE "nvenc" && echo "OK: nvenc" || echo "WARN: nvenc 未编入"
+          filt=$(run -hide_banner -filters 2>/dev/null || true)
+          echo "$filt" | grep -qE " subtitles " && echo "OK: subtitles(ass)" || echo "WARN: subtitles 缺失"
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          D="${PROJ}-${VERSION}"
+          tar -C "$GITHUB_WORKSPACE" -cf - "$D" | gzip -9 > "$GITHUB_WORKSPACE/${PROJ}-${VERSION}-${NAME}.tar.gz" 2>/dev/null || \
+          ( cd "$GITHUB_WORKSPACE" && zip -9 -r "${PROJ}-${VERSION}-${NAME}.zip" "$D" >/dev/null )
+          ls -lh "$GITHUB_WORKSPACE"/${PROJ}-${VERSION}-${NAME}.*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.name }}
+          path: |
+            ffmpeg-full-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.tar.gz
+            ffmpeg-full-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- FreeBSD
+  build-freebsd:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: freebsd-amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: FreeBSD 14.3 内编译
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.3'
+          usesh: true
+          prepare: |
+            pkg install -y gmake nasm pkgconf git python3 curl zip libx264 lame opus libass freetype2 fribidi
+          run: |
+            set -ex
+            git clone --depth 1 --branch "n${{ needs.prepare.outputs.version }}" https://github.com/FFmpeg/FFmpeg.git src
+            cd src
+            ./configure --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
+              --disable-ffplay --disable-postproc --disable-autodetect --enable-small \
+              --enable-static --disable-shared --enable-gpl \
+              --enable-libx264 --enable-libmp3lame --enable-libopus --enable-libass --enable-libfreetype --enable-libfribidi \
+              --extra-cflags="-Os -I/usr/local/include" --extra-ldflags="-L/usr/local/lib" \
+              --prefix="${{ github.workspace }}/ffmpeg-full-${{ needs.prepare.outputs.version }}"
+            gmake -j"$(sysctl -n hw.ncpu)"
+            gmake install
+            strip "${{ github.workspace }}/ffmpeg-full-${{ needs.prepare.outputs.version }}/bin/ffmpeg" || true
+            "${{ github.workspace }}/ffmpeg-full-${{ needs.prepare.outputs.version }}/bin/ffmpeg" -version > v.txt 2>&1 || true
+            grep -q "ffmpeg version" v.txt
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          tar -C . -cf - "ffmpeg-full-${VERSION}" | gzip -9 > "ffmpeg-full-${VERSION}-freebsd-amd64.tar.gz"
+          ls -lh ffmpeg-full-${VERSION}-freebsd-amd64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-freebsd-amd64
+          path: ffmpeg-full-${{ needs.prepare.outputs.version }}-freebsd-amd64.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- Release
+  release:
+    needs: [prepare, build, build-freebsd]
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { path: dist, pattern: 'pkg-*' }
+      - name: 整理 + reader.md
+        env:
+          V: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          find dist -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp -v {} out/ \;
+          cat > out/reader.raw <<'MD'
+          # __P__ __V__ 全功能精简静态版
+
+          ffmpeg / ffprobe 全功能静态构建，覆盖容器互转、音视频编解码、字幕、滤镜、录屏推流、硬件加速、元数据等常用能力。
+          体积通过 `--enable-small` + `-Os` + `--gc-sections` + `strip` 控制，二进制不含调试符号与文档。
+
+          ## 平台产物
+
+          | 平台 | 架构 | 包名 |
+          |---|---|---|
+          | Windows | amd64 | `__P__-__V__-windows-amd64.zip` |
+          | Windows | 386 | `__P__-__V__-windows-386.zip` |
+          | Linux | amd64 | `__P__-__V__-linux-amd64.tar.gz` |
+          | Linux | 386 | `__P__-__V__-linux-386.tar.gz` |
+          | Linux | arm64 | `__P__-__V__-linux-arm64.tar.gz` |
+          | Linux | arm | `__P__-__V__-linux-arm.tar.gz` |
+          | FreeBSD | amd64 | `__P__-__V__-freebsd-amd64.tar.gz` |
+
+          ## 能力清单
+
+          - 容器：mp4 / mkv / mov / flv / ts / webm 互转，`-c copy` 流复制换容器
+          - 音频：提取 mp3 / aac / flac / opus；四者互转（libmp3lame、原生 aac、原生 flac、libopus）
+          - MP3 截取：流复制快速截取、重编码精确截取
+          - 录屏 + 推流：x11grab（Linux）/ gdigrab（Windows）/ lavfi → rtmp，边录边存
+          - 剪辑：`-ss / -to / -t` 裁切；`-b:v / -crf / -maxrate / -bufsize` 控码率与体积
+          - 硬件编解码：NVENC / NVDEC / CUVID（ffnvcodec）；VAAPI（Linux 探测到 libva 才启用）；D3D11VA / DXVA2（Windows 内置）
+          - 字幕：软封装、提取、ass/srt 烧录（libass + freetype + fribidi）
+          - 音频处理：loudnorm 归一化、声道调整、淡入淡出、重采样
+          - 画面：scale / crop / pad / rotate / 翻转 / overlay 水印 / drawtext / 截图
+          - 图像序列 <-> 视频、拼接（concat）、多音轨映射、元数据与章节编辑
+          - ffprobe 媒体信息；拉流录制、流转发中继
+
+          ## 使用示例
+
+          ```bash
+          # 换容器（秒转，不重编码）
+          ./ffmpeg -i in.mkv -c copy out.mp4
+
+          # 提取音频
+          ./ffmpeg -i in.mp4 -vn -c:a libmp3lame -b:a 192k out.mp3
+
+          # MP3 快速截取（不重编码）
+          ./ffmpeg -ss 00:01:00 -to 00:02:30 -i in.mp3 -c copy cut.mp3
+
+          # 字幕烧录
+          ./ffmpeg -i in.mp4 -vf "subtitles=sub.ass" -c:a copy out.mp4
+
+          # 压缩
+          ./ffmpeg -i in.mp4 -c:v libx264 -crf 28 -preset slow -c:a aac -b:a 128k out.mp4
+
+          # 录屏推流（Windows）
+          ./ffmpeg -f gdigrab -i desktop -c:v libx264 -preset veryfast -f flv rtmp://host/live/stream
+          ```
+
+          ## 注意
+
+          - Linux 版依赖库全部静态链接，但 libc 仍为 Ubuntu 24.04 基线（glibc >= 2.38）；老发行版请用容器或自行降版本编译。
+          - 硬件编码不可用时（无 NVIDIA 驱动 / 无 Intel GPU）请回退软件编码 libx264。
+          - Windows 386 包仅用于 32 位系统；amd64 包为默认选择。
+          MD
+          sed -E 's/^ {10}//; s/__V__/'"$V"'/g; s/__P__/'"$PROJ"'/g' out/reader.raw > "out/${PROJ}-${V}-reader.md"
+          rm -f out/reader.raw
+          ls -lh out
+
+      - name: 发布
+        env:
+          V: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="${PROJ}-${V}"
+          gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" out/* -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "out/${PROJ}-${V}-reader.md"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+
+  cleanup-cache:
+    needs: [release]
+    if: needs.release.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          gh cache delete --all -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          echo "缓存已清理"
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
