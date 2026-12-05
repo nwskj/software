@@ -321,7 +321,7 @@ jobs:
               --disable-ffplay --disable-autodetect --enable-small \
               --enable-static --disable-shared --enable-gpl \
               --enable-libx264 --enable-libmp3lame --enable-libopus --enable-libass --enable-libfreetype --enable-libfribidi \
-              --extra-cflags="-Os -I/usr/local/include -I/usr/local/include/freetype2" \
+              --extra-cflags="-Os -I/usr/local/include" \
               --extra-ldflags="-L/usr/local/lib" --extra-libs="-lass -lfribidi -lfreetype -lm" \
               --prefix="${{ github.workspace }}/ffmpeg-full-${{ needs.prepare.outputs.version }}"
             gmake -j"$(sysctl -n hw.ncpu)"
