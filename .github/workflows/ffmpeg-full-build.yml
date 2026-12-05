@@ -300,29 +300,20 @@ jobs:
           release: '14.3'
           usesh: true
           prepare: |
-            pkg install -y gmake nasm pkgconf git python3 curl zip libx264 lame opus freetype2 fribidi
+            pkg install -y gmake nasm pkgconf git python3 curl zip libx264 lame opus
           run: |
             set -ex
             set -e
-            # FreeBSD 源里的 multimedia/libass 版本/依赖不稳定，直接源码编 0.14.0（无 harfbuzz 依赖）
-            fetch -q https://github.com/libass/libass/releases/download/0.14.0/libass-0.14.0.tar.xz || curl -fsSLO https://github.com/libass/libass/releases/download/0.14.0/libass-0.14.0.tar.xz
-            tar xJf libass-0.14.0.tar.xz
-            cd libass-0.14.0
-            ./configure --prefix=/usr/local --enable-static --disable-shared --disable-fontconfig \
-              --disable-require-system-font-provider \
-              FREETYPE_CFLAGS="-I/usr/local/include/freetype2" FREETYPE_LIBS="-L/usr/local/lib -lfreetype"
-            gmake -j"$(sysctl -n hw.ncpu)" && gmake install
-            printf 'prefix=/usr/local\nlibdir=/usr/local/lib\nincludedir=/usr/local/include\n\nName: libass\nDescription: libass subtitle renderer\nVersion: 0.14.0\nLibs: -L${libdir} -lass -lfribidi -lfreetype\nCflags: -I${includedir} -I${includedir}/freetype2\n' > /usr/local/lib/pkgconfig/libass.pc
-            cd ..
+            echo "FreeBSD：跳过 libass/freetype 字幕链（交叉静态链在 FreeBSD runner 上不稳定），其余功能全保留"
             git clone --depth 1 --branch "n${{ needs.prepare.outputs.version }}" https://github.com/FFmpeg/FFmpeg.git src
             cd src
             export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
             ./configure --cc=cc --cxx=c++ --pkg-config=pkg-config --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
               --disable-ffplay --disable-autodetect --enable-small \
               --enable-static --disable-shared --enable-gpl \
-              --enable-libx264 --enable-libmp3lame --enable-libopus --enable-libass --enable-libfreetype --enable-libfribidi \
+              --enable-libx264 --enable-libmp3lame --enable-libopus \
               --extra-cflags="-Os -I/usr/local/include" \
-              --extra-ldflags="-L/usr/local/lib" --extra-libs="-lass -lfribidi -lfreetype -lm" \
+              --extra-ldflags="-L/usr/local/lib" --extra-libs="-lm" \
               --prefix="${{ github.workspace }}/ffmpeg-full-${{ needs.prepare.outputs.version }}"
             gmake -j"$(sysctl -n hw.ncpu)"
             gmake install
