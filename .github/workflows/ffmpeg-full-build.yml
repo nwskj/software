@@ -210,6 +210,7 @@ jobs:
           export PKG_CONFIG_PATH="$P/lib/pkgconfig:$P/share/pkgconfig:/usr/local/lib/pkgconfig"
           echo "--- deps pkgconfig ---"; ls -l "$P/lib/pkgconfig"
           pkg-config --modversion libass || true; pkg-config --modversion ffnvcodec || true
+          LDX="-Wl,--gc-sections -L$P/lib -static"; [ "$NAME" = linux-386 ] && LDX="$LDX -m32"
           LIBSX="-lass -lfribidi -lfreetype -lz -lm"
           case "$NAME" in windows-*) LIBSX="-lass -lfribidi -lfreetype -lz" ;; *) LIBSX="$LIBSX -lpthread" ;; esac
           ./configure $CFG $OPT \
@@ -219,7 +220,8 @@ jobs:
             --enable-gpl --enable-libx264 --enable-libmp3lame --enable-libopus \
             --enable-libass --enable-libfreetype --enable-libfribidi \
             --extra-cflags="-Os $([ "$NAME" = linux-386 ] && echo -m32) -ffunction-sections -fdata-sections -I$P/include -I$P/include/freetype2" \
-            --extra-ldflags="-Wl,--gc-sections -L$P/lib -static" \
+            --pkg-config=pkg-config \
+            --extra-ldflags="$LDX" \
             --pkg-config-flags="--static" \
             --extra-libs="$LIBSX" \
             --prefix="$GITHUB_WORKSPACE/${PROJ}-${VERSION}" || { echo "=== configure 失败，config.log 尾部 ==="; tail -60 ffbuild/config.log; exit 1; }
