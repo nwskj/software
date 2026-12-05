@@ -204,7 +204,12 @@ jobs:
           pkg-config --exists libva && OPT="$OPT --enable-vaapi"
           pkg-config --exists libmfx && OPT="$OPT --enable-libmfx"
 
-          export PKG_CONFIG_PATH="$P/lib/pkgconfig:$P/share/pkgconfig"
+          # 把 .pc 同时装到系统默认搜索路径，避免 PKG_CONFIG_PATH 在某些 shell 里失效
+          sudo mkdir -p /usr/local/lib/pkgconfig
+          sudo cp -f "$P"/lib/pkgconfig/*.pc /usr/local/lib/pkgconfig/ 2>/dev/null || true
+          export PKG_CONFIG_PATH="$P/lib/pkgconfig:$P/share/pkgconfig:/usr/local/lib/pkgconfig"
+          echo "--- deps pkgconfig ---"; ls -l "$P/lib/pkgconfig"
+          pkg-config --modversion libass || true; pkg-config --modversion ffnvcodec || true
           LIBSX="-lass -lfribidi -lfreetype -lz -lm"
           case "$NAME" in windows-*) LIBSX="-lass -lfribidi -lfreetype -lz" ;; *) LIBSX="$LIBSX -lpthread" ;; esac
           ./configure $CFG $OPT \
