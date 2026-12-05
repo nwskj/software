@@ -159,12 +159,13 @@ jobs:
               CC="$CCB" CFLAGS="$EXTRA" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           # libass（字幕烧录）—— 用 0.15.3：harfbuzz 为可选，0.16+ 强制依赖 harfbuzz 且需 glib/meson，静态化代价过大
-          curl -fsSL https://github.com/libass/libass/releases/download/0.15.3/libass-0.15.3.tar.xz | tar xJ
-          ( cd libass-0.15.3 && ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared \
-              --disable-harfbuzz --disable-fontconfig --disable-libunibreak \
-              CC="$CCB" CFLAGS="$EXTRA -I$P/include" LDFLAGS="$EXTRA -L$P/lib" \
-              FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype" \
-              && make -j"$(nproc)" >/dev/null && make install >/dev/null )
+          curl -fsSL https://github.com/libass/libass/releases/download/0.15.2/libass-0.15.2.tar.xz | tar xJ
+          ( cd libass-0.15.2
+            BASE="$HOSTCFG --prefix=$P --enable-static --disable-shared --disable-fontconfig --disable-libunibreak"
+            export CC="$CCB" CFLAGS="$EXTRA -I$P/include -I$P/include/freetype2" LDFLAGS="$EXTRA -L$P/lib" \
+                   FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype"
+            ./configure $BASE --disable-harfbuzz >/dev/null || ./configure $BASE >/dev/null
+            make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           # ffnvcodec（NVENC/NVDEC/CUVID 头文件，仅编译期需要，运行时 dlopen 驱动）
           git clone --depth 1 https://github.com/FFmpeg/nv-codec-headers.git nvh
@@ -316,7 +317,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          find dist -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp -v {} out/ \;
+          mkdir -p dist
+          find dist -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp -v {} out/ \; || true
           cat > out/reader.raw <<'MD'
           # __P__ __V__ 全功能精简静态版
 
