@@ -253,11 +253,11 @@ jobs:
           fi
           ./configure $CFG $OPT \
             --disable-doc --disable-debug --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages \
-            --disable-ffplay --disable-autodetect --enable-small \
+            --disable-ffplay --disable-autodetect --enable-zlib \
             --enable-static --disable-shared \
             --enable-gpl --enable-libx264 --enable-libmp3lame --enable-libopus \
             $ASSOPT --enable-libfreetype --enable-libfribidi \
-            --extra-cflags="-Os $([ "$NAME" = linux-386 ] && echo -m32) $([ "$NAME" = linux-arm ] && echo "-mfpu=neon -mfloat-abi=hard") -ffunction-sections -fdata-sections -I$P/include -I$P/include/freetype2" \
+            --extra-cflags="-O2 $([ "$NAME" = linux-386 ] && echo -m32) $([ "$NAME" = linux-arm ] && echo "-mfpu=neon -mfloat-abi=hard") -ffunction-sections -fdata-sections -I$P/include -I$P/include/freetype2" \
             --pkg-config=pkg-config \
             --extra-ldflags="$LDX" \
             --pkg-config-flags="--static" \
@@ -333,10 +333,10 @@ jobs:
             cd src
             export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
             ./configure --cc=cc --cxx=c++ --pkg-config=pkg-config --disable-doc --disable-debug --disable-htmlpages --disable-manpages \
-              --disable-ffplay --disable-autodetect --enable-small \
+              --disable-ffplay --disable-autodetect --enable-zlib \
               --enable-static --disable-shared --enable-gpl \
               --enable-libx264 --enable-libmp3lame --enable-libopus \
-              --extra-cflags="-Os -I/usr/local/include" \
+              --extra-cflags="-O2 -I/usr/local/include" \
               --extra-ldflags="-L/usr/local/lib" --extra-libs="-lm" \
               --prefix="${{ github.workspace }}/ffmpeg-full-${{ needs.prepare.outputs.version }}"
             gmake -j"$(sysctl -n hw.ncpu)"
