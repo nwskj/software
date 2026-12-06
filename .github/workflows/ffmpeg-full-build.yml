@@ -194,7 +194,7 @@ jobs:
           case "$NAME" in
             windows-*)
               curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 https://github.com/GPUOpen-LibrariesAndSDKs/AMF/archive/refs/heads/master.tar.gz | tar xz || true
-              if [ -d AMF-master/amf/public/include ]; then cp -r AMF-master/amf/public/include/AMF "$P/include/"; echo "AMF 头已就位"; fi
+              if [ -d AMF-master/amf/public/include ]; then mkdir -p "$P/include/AMF"; cp -r AMF-master/amf/public/include/. "$P/include/AMF/"; echo "AMF 头已就位"; ls "$P/include/AMF" | head -3; fi
               ;;
           esac
 
@@ -233,7 +233,8 @@ jobs:
           export PKG_CONFIG_PATH="$P/lib/pkgconfig:$P/share/pkgconfig:/usr/local/lib/pkgconfig"
           echo "--- deps pkgconfig ---"; ls "$P/lib/pkgconfig"
           OPT=""
-          pkg-config --exists ffnvcodec && OPT="$OPT --enable-ffnvcodec"
+          case "$NAME" in linux-amd64|linux-386|windows-amd64|windows-386)
+            pkg-config --exists ffnvcodec && OPT="$OPT --enable-ffnvcodec" ;; esac
           pkg-config --exists harfbuzz && OPT="$OPT --enable-libharfbuzz"
           pkg-config --exists libva && OPT="$OPT --enable-vaapi"
           pkg-config --exists libmfx && OPT="$OPT --enable-libmfx"
