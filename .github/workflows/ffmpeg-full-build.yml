@@ -161,6 +161,20 @@ jobs:
               CC="$CCB" CFLAGS="$EXTRA" && make -j"$(nproc)" >/dev/null && make install >/dev/null )
 
           if [ "$ASS" = "yes" ]; then
+            # harfbuzz：ffmpeg 9.x 的 drawtext 依赖 libharfbuzz，1.7.6 仍为 autotools 便于交叉静态编译
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 https://github.com/harfbuzz/harfbuzz/releases/download/1.7.6/harfbuzz-1.7.6.tar.bz2 | tar xj
+            ( cd harfbuzz-1.7.6
+              export PKG_CONFIG_PATH="$P/lib/pkgconfig"
+              ./configure $HOSTCFG --prefix="$P" --enable-static --disable-shared \
+                --with-glib=no --with-gobject=no --with-graphite2=no --with-icu=no \
+                --with-cairo=no --with-fontconfig=no --with-freetype=yes \
+                CC="$CCB" CXX="$CXXB" CFLAGS="$EXTRA -I$P/include -I$P/include/freetype2" LDFLAGS="$EXTRA -L$P/lib" \
+                FREETYPE_CFLAGS="-I$P/include/freetype2" FREETYPE_LIBS="-L$P/lib -lfreetype"
+              make -j"$(nproc)" >/dev/null && make install >/dev/null ) || echo "harfbuzz 构建失败，drawtext 将不可用"
+            ls "$P/lib"/libharfbuzz* 2>/dev/null || true
+          fi
+
+          if [ "$ASS" = "yes" ]; then
             # libass 0.14.0（最后一个不强制 harfbuzz 的版本：只需要 freetype + fribidi，静态化最干净）
             curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 https://github.com/libass/libass/releases/download/0.14.0/libass-0.14.0.tar.xz | tar xJ
             ( cd libass-0.14.0
@@ -176,6 +190,13 @@ jobs:
           else
             echo "跳过 libass（$NAME 静态 32 位/armv7 交叉链与 libass 库架构不兼容）"
           fi
+
+          case "$NAME" in
+            windows-*)
+              curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 https://github.com/GPUOpen-LibrariesAndSDKs/AMF/archive/refs/heads/master.tar.gz | tar xz || true
+              if [ -d AMF-master/amf/public/include ]; then cp -r AMF-master/amf/public/include/AMF "$P/include/"; echo "AMF 头已就位"; fi
+              ;;
+          esac
 
           # ffnvcodec（NVENC/NVDEC/CUVID 头文件，仅编译期需要，运行时 dlopen 驱动）
           git clone --depth 1 https://github.com/FFmpeg/nv-codec-headers.git nvh
@@ -206,17 +227,19 @@ jobs:
             windows-386)   CFG="--enable-cross-compile --target-os=mingw32 --arch=x86 --cpu=i686 --cross-prefix=i686-w64-mingw32-" ;;
           esac
           # 可选能力：探测到才开，避免某一平台拉挂整条流水线
-          OPT=""
-          pkg-config --exists ffnvcodec && OPT="$OPT --enable-ffnvcodec"
-          pkg-config --exists libva && OPT="$OPT --enable-vaapi"
-          pkg-config --exists libmfx && OPT="$OPT --enable-libmfx"
-
-          # 把 .pc 同时装到系统默认搜索路径，避免 PKG_CONFIG_PATH 在某些 shell 里失效
+          # 依赖的 .pc 先落到系统搜索路径，再做能力探测（否则 ffnvcodec/libharfbuzz 会漏检）
           sudo mkdir -p /usr/local/lib/pkgconfig
           sudo cp -f "$P"/lib/pkgconfig/*.pc /usr/local/lib/pkgconfig/ 2>/dev/null || true
           export PKG_CONFIG_PATH="$P/lib/pkgconfig:$P/share/pkgconfig:/usr/local/lib/pkgconfig"
-          echo "--- deps pkgconfig ---"; ls -l "$P/lib/pkgconfig"
-          pkg-config --modversion libass || true; pkg-config --modversion ffnvcodec || true
+          echo "--- deps pkgconfig ---"; ls "$P/lib/pkgconfig"
+          OPT=""
+          pkg-config --exists ffnvcodec && OPT="$OPT --enable-ffnvcodec"
+          pkg-config --exists harfbuzz && OPT="$OPT --enable-libharfbuzz"
+          pkg-config --exists libva && OPT="$OPT --enable-vaapi"
+          pkg-config --exists libmfx && OPT="$OPT --enable-libmfx"
+          [ "$NAME" = "windows-amd64" ] || [ "$NAME" = "windows-386" ] && [ -f "$P/include/AMF/core/Factory.h" ] && OPT="$OPT --enable-amf"
+          echo "可选能力: $OPT"
+
           LDX="-Wl,--gc-sections -L$P/lib -static"; [ "$NAME" = linux-386 ] && LDX="$LDX -m32"
           if [ "$ASS" = "yes" ]; then
             LIBSX="-lass -lfribidi -lfreetype -lz -lm"
