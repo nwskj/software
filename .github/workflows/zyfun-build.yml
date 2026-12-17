@@ -1,0 +1,383 @@
+# ============================================================================
+# zyfun-build.yml —— zyfun（Electron + Vue 影视播放器）多平台免安装包构建流水线
+#
+# 上游源码：https://github.com/Hiram-Wong/zyfun（公开仓库，自动取最新 release tag）
+# 运行仓库：本 workflow 所在仓库（发布 Release 也在此仓库）
+#
+# 【硬限制 · 已核实，不可绕过，故未写入矩阵】
+#   1) linux-386        : Electron 41.8.0 官方不再提供 linux-ia32 运行时
+#                         （release 资产仅有 linux-x64 / linux-arm64 / linux-armv7l），无法产出 32 位 Linux 包
+#   2) freebsd-amd64/386/arm64/arm : Electron 从未提供 FreeBSD 运行时，
+#                         electron-builder 亦不支持 freebsd target；GitHub 也无 FreeBSD runner
+#   3) 静态单文件        : Electron 应用内含 Chromium + Node 运行时，
+#                         不存在“静态单文件 exe”，本流水线以「免安装目录包 + 最高压缩 + 裁剪 locales」逼近体积下限
+#
+# 【矩阵内为“可构建”目标，其中两个为“尽力而为”，运行校验不通过则不发布】
+#   4) linux-arm(armv7l) : 上游 @libsql/client 无 armv7l 预编译二进制，应用启动必然崩溃，故不入矩阵
+#   5) win-386           : 上游 @libsql/client 无 win32-ia32 预编译二进制，可能启动即崩，
+#                          故标为 besteffort=true：真实启动校验，通过才发布，不通过自动跳过且不阻塞整条流水线
+# ============================================================================
+
+name: zyfun-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '指定版本号（留空=自动取上游最新 release tag）'
+        required: false
+        default: ''
+  schedule:
+    # 约每 25 天一次（cron 无法精确表达 >31 天的间隔，用每月 1 日与 26 日近似）
+    - cron: '0 3 1,26 * *'
+  push:
+    # 代码 push 不触发重建，避免刷构建；仅手动 / 定时触发
+    branches-ignore:
+      - '**'
+    tags-ignore:
+      - '**'
+
+concurrency:
+  group: zyfun-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  UPSTREAM: Hiram-Wong/zyfun
+  PROJECT: zyfun
+
+jobs:
+  # ---------------------------------------------------------------- 解析版本
+  prepare:
+    name: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - name: Resolve upstream latest release
+        id: v
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [ -n "${INPUT_VERSION}" ]; then
+            case "${INPUT_VERSION}" in v*) TAG="${INPUT_VERSION}" ;; *) TAG="v${INPUT_VERSION}" ;; esac
+          fi
+          if [ -z "${TAG}" ]; then
+            TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+                  "https://api.github.com/repos/${UPSTREAM}/releases/latest" | jq -r '.tag_name // empty')
+          fi
+          if [ -z "${TAG}" ] || [ "${TAG}" = "null" ]; then
+            TAG=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM}.git" \
+                  | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.' | sort -V | tail -1)
+          fi
+          [ -n "${TAG}" ] || { echo "无法解析上游 tag"; exit 1; }
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "上游版本: ${TAG}"
+
+  # ---------------------------------------------------------------- 分平台构建
+  build:
+    name: ${{ matrix.label }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 70
+    continue-on-error: ${{ matrix.besteffort == 'yes' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: 'windows-amd64', os: 'windows-latest',  platform: 'win',   arch: 'x64',    pkg: 'amd64',  verify: 'yes', besteffort: 'no'  }
+          - { label: 'windows-386',   os: 'windows-latest',  platform: 'win',   arch: 'ia32',   pkg: '386',    verify: 'yes', besteffort: 'yes' }
+          - { label: 'windows-arm64', os: 'windows-11-arm',  platform: 'win',   arch: 'arm64',  pkg: 'arm64',  verify: 'yes', besteffort: 'yes' }
+          - { label: 'linux-amd64',   os: 'ubuntu-latest',   platform: 'linux', arch: 'x64',    pkg: 'amd64',  verify: 'yes', besteffort: 'no'  }
+          - { label: 'linux-arm64',   os: 'ubuntu-24.04-arm',platform: 'linux', arch: 'arm64',  pkg: 'arm64',  verify: 'yes', besteffort: 'no'  }
+
+    steps:
+      - name: Checkout upstream
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Set version in package.json
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: npm version "${VERSION}" --no-git-tag-version --allow-same-version
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Resolve pnpm store
+        id: store
+        shell: bash
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.store.outputs.path }}
+          key: ${{ runner.os }}-${{ runner.arch }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-pnpm-
+
+      - name: Install pnpm dependencies
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Install Linux build/runtime deps
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            rpm libevdev-dev libxtst-dev libx11-dev libxfixes-dev libwayland-dev \
+            libnss3 libgbm1 libasound2t64 libgtk-3-0 libatk-bridge2.0-0 \
+            libxss1 libxrandr2 libxkbcommon0 xvfb zip
+
+      - name: Prepare env file
+        shell: bash
+        run: cp -f .env.example .env
+
+      - name: Build renderer + main
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: pnpm exec electron-vite build
+
+      - name: Package unpacked (${{ matrix.platform }}/${{ matrix.arch }})
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          set -euo pipefail
+          pnpm exec electron-builder \
+            --${{ matrix.platform }} --${{ matrix.arch }} --dir --publish never
+
+      - name: Trim locales + rename dir
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          SRC=$(find dist -maxdepth 1 -type d -name '*unpacked' | head -1)
+          [ -n "${SRC}" ] || { echo "未找到 unpacked 目录"; ls -R dist | head -50; exit 1; }
+          # 只保留简体中文与英文，删掉其余 locales（体积 -8~15MB）
+          if [ -d "${SRC}/locales" ]; then
+            find "${SRC}/locales" -maxdepth 1 -type f \
+              ! -name 'zh-CN.*' ! -name 'en-US.*' -delete || true
+          fi
+          rm -f "${SRC}"/*.pdb "${SRC}"/LICENSE* "${SRC}"/LICENSES* 2>/dev/null || true
+          DEST="${PROJECT}-${VERSION}-${LABEL}"
+          mkdir -p out
+          mv "${SRC}" "dist/${DEST}"
+          echo "DEST=${DEST}" >> "$GITHUB_ENV"
+          du -sh "dist/${DEST}" || true
+
+      - name: Verify runtime (Windows)
+        if: matrix.platform == 'win' && matrix.verify == 'yes'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = $env:DEST
+          $exe = Get-ChildItem -Path "dist/$dir" -Recurse -Filter "zyfun.exe" | Select-Object -First 1
+          if (-not $exe) { Write-Error "找不到 zyfun.exe"; exit 1 }
+          Write-Host "启动: $($exe.FullName)"
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "--no-sandbox --disable-gpu" -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) {
+            Write-Host "FAIL: 进程已退出，exit=$($p.ExitCode)"
+            Get-ChildItem -Path "$env:LOCALAPPDATA\zyfun" -Recurse -Filter "*.log" -ErrorAction SilentlyContinue |
+              Select-Object -First 3 | ForEach-Object { Write-Host "--- $($_.FullName)"; Get-Content $_.FullName -Tail 40 }
+            exit 1
+          }
+          Write-Host "OK: 进程存活 15s"
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+
+      - name: Verify runtime (Linux)
+        if: matrix.platform == 'linux' && matrix.verify == 'yes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXE=$(find "dist/${DEST}" -maxdepth 2 -type f -perm -u+x -name "${PROJECT}" | head -1)
+          [ -n "${EXE}" ] || { echo "找不到可执行文件"; find "dist/${DEST}" -maxdepth 2 | head -40; exit 1; }
+          echo "启动: ${EXE}"
+          xvfb-run -a -s "-screen 0 1280x800x24" "${EXE}" --no-sandbox --disable-gpu > /tmp/app.log 2>&1 &
+          PID=$!
+          sleep 15
+          if kill -0 "${PID}" 2>/dev/null; then
+            echo "OK: 进程存活 15s"
+            kill "${PID}" 2>/dev/null || true
+          else
+            echo "FAIL: 进程已退出"
+            tail -60 /tmp/app.log || true
+            exit 1
+          fi
+
+      - name: Structural check (cross-built, cannot execute here)
+        if: matrix.verify == 'no'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=$(find "dist/${DEST}" -maxdepth 2 -type f -perm -u+x | head -1)
+          [ -n "${BIN}" ] || { echo "产物缺失"; exit 1; }
+          file "${BIN}" || true
+          readelf -h "${BIN}" 2>/dev/null | grep -E 'Class|Machine' || true
+          grep -q 'ARM' <(file "${BIN}") || { echo "架构不符：期望 ARM"; exit 1; }
+          echo "结构校验通过（未做真机运行，见 reader.md 说明）"
+
+      - name: Compress (Windows, max level)
+        if: matrix.platform == 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          7z a -tzip -mx=9 -mmt=on "out/${DEST}-windows-${{ matrix.pkg }}.zip" "dist/${DEST}" > /dev/null
+          ls -lh out/
+
+      - name: Compress (Linux, max level)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          tar -C dist -cf - "${DEST}" | gzip -9 > "out/${DEST}-linux-${{ matrix.pkg }}.tar.gz"
+          ls -lh out/
+
+      - name: Upload package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.label }}
+          path: out/*
+          retention-days: 7
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- 发布
+  release:
+    name: release
+    needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Collect packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: out
+          merge-multiple: true
+
+      - name: Write reader.md
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat > reader.md <<EOF
+          # ${PROJECT} ${VERSION}
+
+          上游源码：https://github.com/Hiram-Wong/zyfun（tag \`${TAG}\`）
+          构建方式：Electron 免安装目录包，运行校验通过后以最高压缩率打包；原目录、中间文件、日志均不发布。
+
+          ## 各平台压缩包对照
+
+          | 文件 | 平台 | 架构 | 说明 |
+          |---|---|---|---|
+          | zyfun-${VERSION}-windows-amd64.zip | Windows 10/11 | x86_64 | 解压即用 |
+          | zyfun-${VERSION}-windows-arm64.zip | Windows 11 ARM | arm64 | 解压即用（若未产出见下方限制） |
+          | zyfun-${VERSION}-windows-386.zip | Windows 10/11 32 位 | ia32 | 尽力而为目标，校验不通过则不发布 |
+          | zyfun-${VERSION}-linux-amd64.tar.gz | Linux | x86_64 | 需 X11/Wayland 桌面 |
+          | zyfun-${VERSION}-linux-arm64.tar.gz | Linux | arm64 | 需 X11/Wayland 桌面 |
+
+          ## 系统架构匹配
+
+          - Windows x64 选 \`windows-amd64\`；ARM 版 Windows（骁龙 X 系列）选 \`windows-arm64\`；
+            老 32 位系统选 \`windows-386\`。
+          - Linux \`uname -m\` 为 \`x86_64\` 选 \`linux-amd64\`，\`aarch64\` 选 \`linux-arm64\`。32 位 Linux 与 armv7l 无官方 Electron 运行时，不提供。
+
+          ## 部署与启动
+
+          Windows：
+          \`\`\`
+          解压 zyfun-${VERSION}-windows-amd64.zip
+          cd zyfun-${VERSION}-windows-amd64
+          .\\zyfun.exe
+          \`\`\`
+
+          Linux：
+          \`\`\`
+          tar -xzf zyfun-${VERSION}-linux-amd64.tar.gz
+          cd zyfun-${VERSION}-linux-amd64
+          chmod +x zyfun chrome-sandbox
+          ./zyfun
+          \`\`\`
+          若提示 sandbox 权限错误：\`sudo chown root:root chrome-sandbox && sudo chmod 4755 chrome-sandbox\`，
+          或临时以 \`./zyfun --no-sandbox\` 启动。
+
+          ## 已知限制（硬限制，非配置问题）
+
+          1. 无 32 位 Linux 包：Electron 41 官方不再发布 linux-ia32 运行时。
+          2. 无 FreeBSD 包：Electron 无 FreeBSD 运行时，electron-builder 不支持该 target，GitHub 亦无 FreeBSD runner。
+          3. 非静态单文件：Electron 内含 Chromium 与 Node 运行时，包体约 80–120MB 属正常；已裁剪 locales 仅保留 zh-CN/en-US。
+          4. win-386：上游依赖 \`@libsql/client\` 无 win32-ia32 预编译原生库，数据库功能可能缺失；
+             该包经真实启动校验，未通过则不发布（因此可能没有 32 位 Windows 包）。
+          5. linux-arm(armv7l)：上游无对应原生库，应用必然启动失败，故不产出该包。
+          5. 首次启动会创建本地数据库与配置文件；无桌面环境（纯 headless 服务器）无法运行本应用。
+
+          ## 权限与常见问题
+
+          - Windows 首次运行可能触发 SmartScreen：选择「更多信息 → 仍要运行」（未签名）。
+          - Linux 无 GPU 环境可加 \`--disable-gpu\`；Wayland 异常可加 \`--ozone-platform=x11\`。
+          - 应用内网络/代理设置需在启动后于设置页配置。
+          EOF
+          sed -i 's/^          //' reader.md
+          ls -lh out/
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.PROJECT }}-${{ needs.prepare.outputs.version }}
+          name: ${{ env.PROJECT }} ${{ needs.prepare.outputs.version }}
+          body_path: reader.md
+          files: |
+            out/*.zip
+            out/*.tar.gz
+            reader.md
+          fail_on_unmatched_files: false
+          draft: false
+          prerelease: false
+
+  # ---------------------------------------------------------------- 清理缓存
+  cleanup-cache:
+    name: cleanup-cache
+    needs: [build, release]
+    if: always() && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Purge repository caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh cache delete --all -R "${GITHUB_REPOSITORY}" || echo "缓存清理失败（忽略）"
