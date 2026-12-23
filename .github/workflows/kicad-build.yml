@@ -1,0 +1,324 @@
+# ============================================================================
+# kicad-build.yml —— KiCad（C++ / CMake / Qt-free wxWidgets + OpenCASCADE）源码构建流水线
+#
+# 上游源码：https://gitlab.com/kicad/code/kicad（GitLab 官方源，自动取最新稳定 tag）
+# 运行仓库：本 workflow 所在仓库（Release 也发布在此）
+#
+# 【硬限制 · 已核实源码与官方 CI，不可绕过，未写入矩阵】
+#   1) windows-amd64 / windows-386 / windows-arm64
+#      官方 Windows CI 依赖私有镜像 registry.gitlab.com/kicad/kicad-ci/windows-build-image/ltsc2022-msvc
+#      与该镜像内预置的 C:\builder\vcpkg，以及 GitLab CI_JOB_TOKEN 鉴权的 NuGet 二进制缓存；
+#      GitHub Actions 的 Windows runner 不支持 Windows 容器，vcpkg 冷编 wxWidgets+Boost+OCCT 需 3–6 小时，
+#      单 job 内无法完成 → 永久跳过（Windows 用户请用 kicad.org 官方安装包）
+#   2) freebsd-amd64 / freebsd-386 / freebsd-arm64 / freebsd-arm
+#      GitHub 无 FreeBSD runner；FreeBSD 无 KiCad 官方 CI，需自编 wxgtk32+Boost+OCCT 且耗时 >2 小时 → 永久跳过
+#   3) linux-386 / windows-386
+#      KiCad 10 仅支持 64 位（上游 CI 只出 x86_64/aarch64；32 位缺 wx3.2 与 OCCT 依赖）→ 永久跳过
+#   4) linux-arm(armv7l) / freebsd-arm
+#      无 32 位 ARM 的 wxGTK3.2 与 OpenCASCADE 依赖，上游无该架构 CI → 永久跳过
+#   5) 静态编译 / 最小体积
+#      KiCad 必须动态链接 wxWidgets、Boost、OpenCASCADE、GTK3，不存在静态单文件；
+#      本流水线安装到独立前缀后打包，体积靠“不打包 3D 模型库 / 文档 / demo”压缩
+#
+# 【矩阵：仅保留可真实构建、可真实运行校验的目标】
+#   linux-amd64  : ubuntu-latest 原生构建
+#   linux-arm64  : ubuntu-24.04-arm 原生构建（公共仓库免费可用，已核实本仓库为 public）
+# ============================================================================
+
+name: kicad-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '指定版本号（如 10.0.9，留空=自动取上游最新稳定 tag）'
+        required: false
+        default: ''
+  schedule:
+    # 约每 25 天一次（cron 无法表达 >31 天间隔，用每月 1 日与 26 日近似）
+    - cron: '0 4 1,26 * *'
+  push:
+    # 代码 push 不触发重建
+    branches-ignore:
+      - '**'
+    tags-ignore:
+      - '**'
+
+concurrency:
+  group: kicad-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  UPSTREAM_URL: https://gitlab.com/kicad/code/kicad.git
+  UPSTREAM_API: https://gitlab.com/api/v4/projects/15502567
+  PROJECT: kicad
+
+jobs:
+  # ---------------------------------------------------------------- 解析版本
+  prepare:
+    name: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - name: Resolve latest stable tag
+        id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION}" ]; then
+            TAG="${INPUT_VERSION}"
+          else
+            TAG=$(curl -fsSL "${UPSTREAM_API}/repository/tags?per_page=100" \
+                  | jq -r '.[].name' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          [ -n "${TAG}" ] || { echo "无法解析上游稳定 tag"; exit 1; }
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "上游版本: ${TAG}"
+
+  # ---------------------------------------------------------------- 构建
+  build:
+    name: ${{ matrix.label }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: 'linux-amd64', os: 'ubuntu-latest',    pkg: 'amd64' }
+          - { label: 'linux-arm64', os: 'ubuntu-24.04-arm', pkg: 'arm64' }
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache gettext git ca-certificates jq \
+            libwxgtk3.2-dev libgtk-3-dev libglib2.0-dev libharfbuzz-dev \
+            libboost-dev libboost-all-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libglew-dev \
+            libcairo2-dev libfontconfig1-dev libpixman-1-dev libx11-dev \
+            libcurl4-openssl-dev libssl-dev libpython3-dev \
+            libocct-ocaf-dev libocct-data-exchange-dev libocct-foundation-dev \
+            libocct-modeling-algorithms-dev libocct-modeling-data-dev libocct-visualization-dev
+          # ngspice 开发包在不同镜像里包名不一致，可用则启用 SPICE，缺失自动降级
+          sudo apt-get install -y --no-install-recommends libngspice0-dev || echo "libngspice0-dev 不可用，SPICE 将关闭"
+
+      - name: Checkout upstream (GitLab)
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${TAG}" "${UPSTREAM_URL}" src
+          cd src && git log --oneline -1
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-kicad-ccache-${{ needs.prepare.outputs.tag }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-kicad-ccache-
+
+      - name: Configure
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$HOME/.ccache" CCACHE_BASEDIR="$PWD"
+          ccache --max-size=2G || true
+          SPICE=ON
+          if ! dpkg -s libngspice0-dev >/dev/null 2>&1; then SPICE=OFF; fi
+          echo "KICAD_SPICE=${SPICE}"
+          cd src
+          cmake -G Ninja -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/../dist/${PROJECT}-${VERSION}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DKICAD_USE_OCC=ON \
+            -DKICAD_SPICE=${SPICE} \
+            -DKICAD_BUILD_I18N=ON \
+            -DKICAD_BUILD_QA_TESTS=OFF
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$HOME/.ccache"
+          ccache -z || true
+          cd src
+          cmake --build build --target install -j "$(nproc)" 2>&1 | tail -n 200
+          ccache -s || true
+
+      - name: Trim install tree
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          D="dist/${PROJECT}-${VERSION}"
+          [ -x "${D}/bin/kicad-cli" ] || { echo "安装树缺失 kicad-cli"; ls -R "${D}" | head -50; exit 1; }
+          # 去掉 3D 模型 / 文档 / demo / 调试符号，仅保留可运行所需
+          rm -rf "${D}"/share/kicad/3dmodels "${D}"/share/doc "${D}"/share/kicad/demos 2>/dev/null || true
+          find "${D}" -name '*.pdb' -o -name '*.ilk' -o -name '*.a' | xargs -r rm -f
+          du -sh "${D}"
+
+      - name: Verify runtime
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          D="dist/${PROJECT}-${VERSION}"
+          export LD_LIBRARY_PATH="$PWD/${D}/lib:$PWD/${D}/lib/kicad${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          VER=$("${D}/bin/kicad-cli" version)
+          echo "kicad-cli version = ${VER}"
+          echo "${VER}" | grep -q "${{ needs.prepare.outputs.version }}" || { echo "版本不符：${VER}"; exit 1; }
+          "${D}/bin/kicad-cli" --help >/dev/null && echo "kicad-cli --help OK"
+          # 核心库可加载性检查
+          LD_LIBRARY_PATH="$PWD/${D}/lib:$PWD/${D}/lib/kicad" ldd "${D}/bin/kicad-cli" | grep -q "not found" && {
+            echo "存在未解析的动态库："; LD_LIBRARY_PATH="$PWD/${D}/lib:$PWD/${D}/lib/kicad" ldd "${D}/bin/kicad-cli" | grep "not found"; exit 1; } || true
+
+      - name: Package (tar.gz, max level)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PKG: ${{ matrix.pkg }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          tar -C dist -cf - "${PROJECT}-${VERSION}" | gzip -9 > "out/${PROJECT}-${VERSION}-linux-${PKG}.tar.gz"
+          ls -lh out/
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.label }}
+          path: out/*
+          retention-days: 7
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- 发布
+  release:
+    name: release
+    needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Collect packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: out
+          merge-multiple: true
+
+      - name: Write reader.md
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cat > "${PROJECT}-${VERSION}-reader.md" <<EOF
+          # ${PROJECT} ${VERSION}
+
+          上游源码：https://gitlab.com/kicad/code/kicad（tag ${VERSION}）
+          构建方式：CMake Release + Ninja，安装到独立前缀后打包；3D 模型库、文档、demo 不打包以控制体积。
+          原始二进制、构建目录、编译日志均不上传 Release。
+
+          ## 各平台压缩包对照
+
+          | 文件 | 平台 | 架构 | 说明 |
+          |---|---|---|---|
+          | ${PROJECT}-${VERSION}-linux-amd64.tar.gz | Linux | x86_64 | 需 X11/Wayland 桌面与会话 |
+          | ${PROJECT}-${VERSION}-linux-arm64.tar.gz | Linux | aarch64 | 同上 |
+
+          ## 系统架构匹配
+
+          - \`uname -m\` = x86_64 → linux-amd64；= aarch64 → linux-arm64。
+          - 32 位系统、FreeBSD、Windows 本流水线不产出（见文末硬限制）。
+
+          ## 依赖安装（Ubuntu 24.04 / Debian 13 同族）
+
+          \`\`\`
+          sudo apt install libwxgtk3.2-1 libboost-filesystem1.83.0 libocct-data-exchange-7.8 \\
+               libocct-ocaf-7.8 libocct-modeling-algorithms-7.8 libglew2.2 libcurl4 \\
+               libcairo2 libfontconfig1 libngspice0
+          \`\`\`
+          发行版包名版本号可能不同，缺哪个按 \`ldd bin/kicad-cli | grep "not found"\` 逐个补。
+
+          ## 部署与启动
+
+          \`\`\`
+          tar -xzf ${PROJECT}-${VERSION}-linux-amd64.tar.gz
+          cd ${PROJECT}-${VERSION}
+          export LD_LIBRARY_PATH=\$PWD/lib:\$PWD/lib/kicad
+          ./bin/kicad                    # 项目管理器
+          ./bin/kicad-cli version        # 命令行工具自检
+          ./bin/pcbnew  ./bin/eeschema   # 单独启动 PCB / 原理图编辑器
+          \`\`\`
+
+          建议做系统级安装，避免 LD_LIBRARY_PATH：
+          \`\`\`
+          sudo cp -r . /usr/local/ && sudo ldconfig
+          \`\`\`
+
+          ## 参数与用法（kicad-cli 常用）
+
+          \`\`\`
+          kicad-cli pcb drc  board.kicad_pcb -o drc.rpt
+          kicad-cli pcb export gerbers board.kicad_pcb -o gerbers/
+          kicad-cli sch export pdf project.kicad_sch -o out.pdf
+          kicad-cli pcb export step board.kicad_pcb -o board.step
+          \`\`\`
+
+          ## 常见问题
+
+          - 启动报 GTK/wx 相关缺失：按上文 apt 列表补齐对应 \`-dev\`/\`-runtime\` 包。
+          - 中文界面：已开启 i18n 编译，系统语言为 zh_CN 时自动中文。
+          - 无桌面（纯 SSH/headless）无法启动 GUI，只能用 \`kicad-cli\` 做批处理。
+
+          ## 硬限制（上游或 GA 层面不可绕过）
+
+          1. **Windows 全架构**：官方 CI 用私有镜像 \`kicad-ci/windows-build-image/ltsc2022-msvc\` + 预置 \`C:\builder\vcpkg\`
+             + GitLab \`CI_JOB_TOKEN\` 鉴权的 NuGet 二进制缓存；GitHub Windows runner 不支持 Windows 容器，
+             冷编 vcpkg（wxWidgets+Boost+OCCT）需 3–6 小时，单 job 无法完成。Windows 请用 kicad.org 官方安装包。
+          2. **FreeBSD 全架构**：GA 无 FreeBSD runner，FreeBSD 无 KiCad 官方 CI，自编 wxgtk32+Boost+OCCT 超 2 小时。
+          3. **所有 32 位目标（linux-386 / windows-386 / linux-arm / freebsd-arm）**：KiCad 10 仅支持 64 位，
+             且 32 位无 wx3.2 / OpenCASCADE 依赖链。
+          4. **非静态编译**：KiCad 依赖 wxWidgets、Boost、OpenCASCADE、GTK3 动态库，不存在静态单文件二进制。
+          EOF
+          sed -i 's/^          //' "${PROJECT}-${VERSION}-reader.md"
+          ls -lh out/ "${PROJECT}-${VERSION}-reader.md"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.PROJECT }}-${{ needs.prepare.outputs.version }}
+          name: ${{ env.PROJECT }} ${{ needs.prepare.outputs.version }}
+          body_path: kicad-${{ needs.prepare.outputs.version }}-reader.md
+          files: |
+            out/*.tar.gz
+            kicad-*-reader.md
+          fail_on_unmatched_files: false
+          draft: false
+          prerelease: false
+
+  # ---------------------------------------------------------------- 清理缓存
+  cleanup-cache:
+    name: cleanup-cache
+    needs: [build, release]
+    if: always() && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Purge repository caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh cache delete --all -R "${GITHUB_REPOSITORY}" || echo "缓存清理失败（忽略）"
