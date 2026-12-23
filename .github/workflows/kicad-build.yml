@@ -77,7 +77,8 @@ jobs:
             TAG="${INPUT_VERSION}"
           else
             TAG=$(curl -fsSL "${UPSTREAM_API}/repository/tags?per_page=100" \
-                  | jq -r '.[].name' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+                  | jq -r '.[].name' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+                  | grep -vE '\.99\.' | sort -V | tail -1)
           fi
           [ -n "${TAG}" ] || { echo "无法解析上游稳定 tag"; exit 1; }
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -106,7 +107,9 @@ jobs:
             libwxgtk3.2-dev libgtk-3-dev libglib2.0-dev libharfbuzz-dev \
             libboost-dev libboost-all-dev \
             libgl1-mesa-dev libglu1-mesa-dev libglew-dev \
-            libcairo2-dev libfontconfig1-dev libpixman-1-dev libx11-dev \
+            libcairo2-dev libfontconfig1-dev libpixman-1-dev libx11-dev libglm-dev \
+            zlib1g-dev libbz2-dev libzstd-dev libfreetype-dev \
+            libgit2-dev swig libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
             libcurl4-openssl-dev libssl-dev libpython3-dev \
             libocct-ocaf-dev libocct-data-exchange-dev libocct-foundation-dev \
             libocct-modeling-algorithms-dev libocct-modeling-data-dev libocct-visualization-dev
