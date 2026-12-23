@@ -117,7 +117,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends libngspice0-dev || echo "libngspice0-dev 不可用，SPICE 将关闭"
           sudo apt-get install -y --no-install-recommends \
             libwxgtk-webview3.2-dev libnng-dev libprotobuf-dev protobuf-compiler \
-            || echo "可选包部分缺失（wxWebView / nng / protobuf），对应特性自动关闭"
+            python3-wxgtk4.0 \
+            || echo "可选包部分缺失（wxWebView / nng / protobuf / wxPython），对应特性自动关闭"
+          python3 -c "import wx" 2>/dev/null && echo "wxPython 可用" || echo "wxPython 不可用，将关闭 WXPYTHON 脚本"
 
       - name: Checkout upstream (GitLab)
         env:
@@ -144,7 +146,9 @@ jobs:
           ccache --max-size=2G || true
           SPICE=ON
           if ! dpkg -s libngspice0-dev >/dev/null 2>&1; then SPICE=OFF; fi
-          echo "KICAD_SPICE=${SPICE}"
+          WXPY=ON
+          python3 -c "import wx" 2>/dev/null || WXPY=OFF
+          echo "KICAD_SPICE=${SPICE} KICAD_SCRIPTING_WXPYTHON=${WXPY}"
           cd src
           cmake -G Ninja -B build \
             -DCMAKE_BUILD_TYPE=Release \
@@ -154,6 +158,7 @@ jobs:
             -DKICAD_USE_OCC=ON \
             -DKICAD_SPICE=${SPICE} \
             -DKICAD_BUILD_I18N=ON \
+            -DKICAD_SCRIPTING_WXPYTHON=${WXPY} \
             -DKICAD_BUILD_QA_TESTS=OFF
 
       - name: Build
