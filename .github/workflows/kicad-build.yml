@@ -109,7 +109,7 @@ jobs:
             libgl1-mesa-dev libglu1-mesa-dev libglew-dev \
             libcairo2-dev libfontconfig1-dev libpixman-1-dev libx11-dev libglm-dev libspnav-dev \
             zlib1g-dev libbz2-dev libzstd-dev libfreetype-dev \
-            libgit2-dev swig libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
+            libgit2-dev swig libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev unixodbc-dev \
             libcurl4-openssl-dev libssl-dev libpython3-dev \
             libocct-ocaf-dev libocct-data-exchange-dev libocct-foundation-dev \
             libocct-modeling-algorithms-dev libocct-modeling-data-dev libocct-visualization-dev
