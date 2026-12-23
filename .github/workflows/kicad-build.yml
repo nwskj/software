@@ -101,15 +101,15 @@ jobs:
     steps:
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 update
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             build-essential cmake ninja-build ccache gettext git ca-certificates jq \
             libwxgtk3.2-dev libgtk-3-dev libglib2.0-dev libharfbuzz-dev \
-            libboost-dev libboost-all-dev \
+            libboost-dev libboost-locale-dev \
             libgl1-mesa-dev libglu1-mesa-dev libglew-dev \
             libcairo2-dev libfontconfig1-dev libpixman-1-dev libx11-dev libglm-dev libspnav-dev \
             zlib1g-dev libbz2-dev libzstd-dev libfreetype-dev \
-            libgit2-dev swig libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev unixodbc-dev \
+            libgit2-dev swig libsecret-1-dev unixodbc-dev \
             libcurl4-openssl-dev libssl-dev libpython3-dev \
             libocct-ocaf-dev libocct-data-exchange-dev libocct-foundation-dev \
             libocct-modeling-algorithms-dev libocct-modeling-data-dev libocct-visualization-dev
